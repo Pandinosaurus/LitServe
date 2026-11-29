@@ -20,7 +20,7 @@ import logging
 import multiprocessing as mp
 import os
 import pickle
-import secrets
+import socket
 import sys
 import threading
 import time
@@ -28,19 +28,20 @@ import uuid
 import warnings
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from queue import Queue
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Literal, Optional, Union
 
 import uvicorn
 import uvicorn.server
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
-from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from starlette.formparsers import MultiPartParser
 from starlette.middleware.gzip import GZipMiddleware
 
 from litserve import LitAPI
+from litserve.auth import _keys_match, api_key_auth, no_auth, oauth2_scheme
 from litserve.callbacks.base import Callback, CallbackRunner, EventTypes
 from litserve.connector import _Connector
 from litserve.loggers import Logger, _LoggerConnector
@@ -53,11 +54,13 @@ from litserve.transport.factory import TransportConfig, create_transport_from_co
 from litserve.utils import (
     LitAPIStatus,
     LoopResponseType,
+    ResponseBufferItem,
     WorkerSetupStatus,
     add_ssl_context_from_env,
     call_after_stream,
     configure_logging,
     is_package_installed,
+    parse_size,
 )
 
 _MCP_AVAILABLE = is_package_installed("mcp")
@@ -69,31 +72,15 @@ mp.allow_connection_pickling()
 
 logger = logging.getLogger(__name__)
 
-# if defined, it will require clients to auth with X-API-Key in the header
-LIT_SERVER_API_KEY = os.environ.get("LIT_SERVER_API_KEY")
-SHUTDOWN_API_KEY = os.environ.get("LIT_SHUTDOWN_API_KEY")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
-
 # FastAPI writes form files to disk over 1MB by default, which prevents serialization by multiprocessing
 MultiPartParser.max_file_size = sys.maxsize
 # renamed in PR: https://github.com/encode/starlette/pull/2780
 MultiPartParser.spool_max_size = sys.maxsize
 
 
-def no_auth():
-    pass
-
-
-def api_key_auth(x_api_key: str = Depends(APIKeyHeader(name="X-API-Key"))):
-    if x_api_key != LIT_SERVER_API_KEY:
-        raise HTTPException(
-            status_code=401, detail="Invalid API Key. Check that you are passing a correct 'X-API-Key' in your header."
-        )
-
-
 async def _mixed_response_to_buffer(
     transport: MessageTransport,
-    response_buffer: Dict[str, Union[Tuple[deque, asyncio.Event], asyncio.Event]],
+    response_buffer: dict[str, ResponseBufferItem],
     consumer_id: int = 0,
 ):
     """Handle both regular and streaming responses.
@@ -107,15 +94,22 @@ async def _mixed_response_to_buffer(
             if result is None:
                 continue
 
-            uid, (*response, response_type) = result
+            uid, (*response, response_type, worker_id) = result
+
+            response_item = response_buffer.get(uid)
+            if response_item is None:
+                continue
+
+            if response[1] == LitAPIStatus.START:
+                response_item.worker_id = int(worker_id)
+                continue
+
             if response_type == LoopResponseType.STREAMING:
-                stream_response_buffer, event = response_buffer[uid]
-                stream_response_buffer.append(response)
-                event.set()
+                response_item.response_queue.append(response)
+                response_item.event.set()
             else:
-                event = response_buffer.pop(uid)
-                response_buffer[uid] = response
-                event.set()
+                response_item.response = response
+                response_item.event.set()
         except asyncio.CancelledError:
             logger.debug("Response queue to buffer task was cancelled")
             break
@@ -126,7 +120,7 @@ async def _mixed_response_to_buffer(
 
 async def response_queue_to_buffer(
     transport: MessageTransport,
-    response_buffer: Dict[str, Union[Tuple[deque, asyncio.Event], asyncio.Event]],
+    response_buffer: dict[str, ResponseBufferItem],
     consumer_id: int,
     litapi_connector: "_LitAPIConnector",
 ):
@@ -146,10 +140,18 @@ async def response_queue_to_buffer(
                 if result is None:
                     continue
 
-                uid, (*response, _) = result
-                stream_response_buffer, event = response_buffer[uid]
-                stream_response_buffer.append(response)
-                event.set()
+                uid, (*response, response_type, worker_id) = result
+
+                response_item = response_buffer.get(uid)
+                if response_item is None:
+                    continue
+
+                if response[1] == LitAPIStatus.START:
+                    response_item.worker_id = int(worker_id)
+                    continue
+
+                response_item.response_queue.append(response)
+                response_item.event.set()
             except asyncio.CancelledError:
                 logger.debug("Response queue to buffer task was cancelled")
                 break
@@ -164,10 +166,18 @@ async def response_queue_to_buffer(
                 if result is None:
                     continue
 
-                uid, (*response, _) = result
-                event = response_buffer.pop(uid)
-                response_buffer[uid] = response
-                event.set()
+                uid, (*response, response_type, worker_id) = result
+
+                response_item = response_buffer.get(uid)
+                if response_item is None:
+                    continue
+
+                if response[1] == LitAPIStatus.START:
+                    response_item.worker_id = int(worker_id)
+                    continue
+
+                response_item.response = response
+                response_item.event.set()
             except asyncio.CancelledError:
                 logger.debug("Response queue to buffer task was cancelled")
                 break
@@ -200,7 +210,7 @@ class _LitAPIConnector:
     before use.
 
     Attributes:
-        lit_apis (List[LitAPI]): A list of `LitAPI` instances managed by this connector.
+        lit_apis (list[LitAPI]): A list of `LitAPI` instances managed by this connector.
 
     Methods:
         pre_setup(): Calls the `pre_setup` method on all managed `LitAPI` instances.
@@ -255,7 +265,7 @@ class _LitAPIConnector:
         for lit_api in self.lit_apis:
             lit_api.set_logger_queue(queue)
 
-    def get_mcp_tools(self) -> List["ToolEndpointType"]:
+    def get_mcp_tools(self) -> list["ToolEndpointType"]:
         mcp_tools = []
         for lit_api in self.lit_apis:
             if lit_api.mcp:
@@ -277,7 +287,7 @@ class BaseRequestHandler(ABC):
             return await request.json()
         return request
 
-    async def _submit_request(self, payload: dict) -> Tuple[str, asyncio.Event]:
+    async def _submit_request(self, payload: dict, headers: Optional[dict] = None) -> tuple[str, asyncio.Event]:
         """Submit request to worker queue."""
         request_queue = self.server._get_request_queue(self.lit_api.api_path)
         response_queue_id = self.server.app.response_queue_id
@@ -290,33 +300,34 @@ class BaseRequestHandler(ABC):
             litserver=self.server,
         )
 
-        request_queue.put((response_queue_id, uid, time.monotonic(), payload))
+        request_queue.put((response_queue_id, uid, time.monotonic(), payload, headers or {}))
         logger.debug(f"Submitted request uid={uid}")
         return uid, response_queue_id
 
     @abstractmethod
-    async def handle_request(self, request, request_type) -> Response:
+    async def handle_request(self, request, request_type, headers: Optional[dict] = None) -> Response:
         pass
 
 
 class RegularRequestHandler(BaseRequestHandler):
-    async def handle_request(self, request, request_type) -> Response:
+    async def handle_request(self, request, request_type, headers: Optional[dict] = None) -> Response:
         try:
             logger.debug(f"Handling request: {request}")
             # Prepare request
             payload = await self._prepare_request(request, request_type)
 
             # Submit to worker
-            uid, _ = await self._submit_request(payload)
+            uid, _ = await self._submit_request(payload, headers)
 
             # Wait for response
             event = asyncio.Event()
-            self.server.response_buffer[uid] = event
+            self.server.response_buffer[uid] = ResponseBufferItem(event)
 
             await event.wait()
 
             # Process response
-            response, status = self.server.response_buffer.pop(uid)
+            response_buffer_item = self.server.response_buffer.pop(uid)
+            response, status = response_buffer_item.response
 
             if status == LitAPIStatus.ERROR:
                 self._handle_error_response(response)
@@ -353,18 +364,18 @@ class RegularRequestHandler(BaseRequestHandler):
 
 
 class StreamingRequestHandler(BaseRequestHandler):
-    async def handle_request(self, request, request_type) -> StreamingResponse:
+    async def handle_request(self, request, request_type, headers: Optional[dict] = None) -> StreamingResponse:
         try:
             # Prepare request
             payload = await self._prepare_request(request, request_type)
 
             # Submit to worker
-            uid, _ = await self._submit_request(payload)
+            uid, _ = await self._submit_request(payload, headers)
 
             # Set up streaming response
             event = asyncio.Event()
             response_queue = deque()
-            self.server.response_buffer[uid] = (response_queue, event)
+            self.server.response_buffer[uid] = ResponseBufferItem(event=event, response_queue=response_queue)
 
             # Create streaming response
             response_generator = call_after_stream(
@@ -374,11 +385,24 @@ class StreamingRequestHandler(BaseRequestHandler):
                 litserver=self.server,
             )
 
-            return StreamingResponse(response_generator)
+            async def stream_with_cleanup():
+                try:
+                    async for item in response_generator:
+                        yield item
+                finally:
+                    self.server.response_buffer.pop(uid, None)
+
+            return StreamingResponse(stream_with_cleanup())
 
         except Exception as e:
             logger.exception(f"Error handling streaming request: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
+
+
+class _Server(uvicorn.server.Server):
+    def run(self, worker_id: int, sockets: Union[list[socket.socket], None] = None) -> None:
+        os.environ["LITSERVE_WORKER_ID"] = str(worker_id)
+        return super().run(sockets)
 
 
 class LitServer:
@@ -489,15 +513,24 @@ class LitServer:
         enable_shutdown_api:
             Enable remote shutdown capability. Defaults to False.
 
-            - Requires authentication token (set LIT_SHUTDOWN_API_KEY env var)
+            - Requires the `LIT_SHUTDOWN_API_KEY` env var to be set, otherwise `LitServer` raises a `ValueError`
             - Useful for automated deployment pipelines
+
+        restart_workers:
+            Enable this option to automatically restart
+            workers if a critical error occurs. Defaults to False.
+
+            - When enabled, the worker loop will exit using `os._exit(1)`,
+            allowing the main process to recreate the worker.
+
 
     Content & Middleware:
         max_payload_size:
-            Maximum request size. Defaults to "100MB".
+            Maximum request size. Defaults to None (no limit).
 
-            - String format: "10MB", "1GB"
+            - String format: "500KB", "10MB", "1GB" (binary units, 1KB = 1024 bytes)
             - Integer format: bytes (1048576 for 1MB)
+            - Invalid or non-positive values raise a ValueError
             - Increase for large images/videos
 
         middlewares:
@@ -609,6 +642,29 @@ class LitServer:
         server = ls.LitServer(StreamingAPI(stream=True))
         ```
 
+        Per-route using dict
+        ```python
+        server = ls.LitServer(
+            [sentiment_api, generate_api],
+            accelerator="cuda",
+            devices=[0, 1],
+            workers_per_device={
+                "/sentiment": 2,  # 2 workers per GPU for sentiment
+                "/generate": 3,   # 3 workers per GPU for generation
+            },
+        )
+        ```
+
+        Per-api position
+        ```python
+        server = ls.LitServer(
+            [sentiment_api, generate_api],
+            accelerator="cuda",
+            devices=[0, 1],
+            workers_per_device=[2, 3],  # sentiment then generate (same order as API list)
+        )
+        ```
+
     Deployment:
         Self-hosted:
         ```bash
@@ -629,7 +685,7 @@ class LitServer:
 
     def __init__(
         self,
-        lit_api: Union[LitAPI, List[LitAPI]],
+        lit_api: Union[LitAPI, list[LitAPI]],
         accelerator: Literal["cpu", "cuda", "mps", "auto"] = "auto",
         devices: Union[int, Literal["auto"]] = "auto",
         workers_per_device: int = 1,
@@ -640,11 +696,11 @@ class LitServer:
         enable_shutdown_api: bool = False,
         model_metadata: Optional[dict] = None,
         spec: Optional[LitSpec] = None,
-        max_payload_size=None,
+        max_payload_size: Optional[Union[int, float, str]] = None,
         track_requests: bool = False,
-        callbacks: Optional[Union[List[Callback], Callback]] = None,
+        callbacks: Optional[Union[list[Callback], Callback]] = None,
         middlewares: Optional[list[Union[Callable, tuple[Callable, dict]]]] = None,
-        loggers: Optional[Union[Logger, List[Logger]]] = None,
+        loggers: Optional[Union[Logger, list[Logger]]] = None,
         fast_queue: bool = False,
         disable_openapi_url: bool = False,
         # All the following arguments are deprecated and will be removed in v0.3.0
@@ -653,6 +709,7 @@ class LitServer:
         stream: bool = False,
         api_path: Optional[str] = None,
         loop: Optional[Union[str, LitLoop]] = None,
+        restart_workers: bool = False,
     ):
         if max_batch_size is not None:
             warnings.warn(
@@ -720,21 +777,24 @@ class LitServer:
         if enable_shutdown_api and not shutdown_path.startswith("/"):
             raise ValueError("shutdown_path must start with '/'. Please provide a valid api path like '/shutdown'")
 
-        global SHUTDOWN_API_KEY
-        if enable_shutdown_api and not SHUTDOWN_API_KEY:
-            SHUTDOWN_API_KEY = secrets.token_urlsafe(32)
-            logger.warning(
-                "LitServe's Shutdown API is enabled, but the `LIT_SHUTDOWN_API_KEY` environment variable is missing."
-                f"Generated shutdown API key: {SHUTDOWN_API_KEY}"
-            )
+        # Held on the instance so two servers in one process don't clobber each other's key.
+        self._shutdown_api_key = os.environ.get("LIT_SHUTDOWN_API_KEY")
         if enable_shutdown_api:
+            if not self._shutdown_api_key:
+                raise ValueError(
+                    "The Shutdown API is enabled but no shutdown key is set. Set the `LIT_SHUTDOWN_API_KEY` "
+                    "environment variable to a secret value, for example:\n"
+                    "    export LIT_SHUTDOWN_API_KEY="
+                    "\"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')\""
+                )
+            # Never log the key itself. Double quotes so the shell expands the variable.
             curl_command = (
-                "curl -X 'POST' 'http://localhost:8000/shutdown' "
+                f"curl -X 'POST' 'http://localhost:8000{shutdown_path}' "
                 "-H 'accept: application/json' "
-                f"-H 'Authorization: Bearer {SHUTDOWN_API_KEY}' "
+                '-H "Authorization: Bearer $LIT_SHUTDOWN_API_KEY" '
                 "-d ''"
             )
-            logger.info(f"To shutdown the server, run command: \n{curl_command}\n")
+            logger.info(f"To shutdown the server, export LIT_SHUTDOWN_API_KEY and run command: \n{curl_command}\n")
         try:
             json.dumps(model_metadata)
         except (TypeError, ValueError):
@@ -751,20 +811,24 @@ class LitServer:
         self.timeout = timeout
         self.litapi_connector.set_request_timeout(timeout)
         self.app = FastAPI(lifespan=self.lifespan, openapi_url="" if disable_openapi_url else "/openapi.json")
+        self._disable_openapi_url = disable_openapi_url
+
         self.app.response_queue_id = None
-        self.response_buffer = {}
+        self.response_buffer: dict[str, ResponseBufferItem] = {}
         # gzip does not play nicely with streaming, see https://github.com/tiangolo/fastapi/discussions/8448
         if not self.litapi_connector.any_stream():
             middlewares.append((GZipMiddleware, {"minimum_size": 1000}))
         if max_payload_size is not None:
+            max_payload_size = parse_size(max_payload_size, name="max_payload_size")
             middlewares.append((MaxSizeMiddleware, {"max_size": max_payload_size}))
-        self.active_counters: List[mp.Value] = []
+        self.active_counters: list[mp.Value] = []
         self.middlewares = middlewares
         self._logger_connector = _LoggerConnector(self, loggers)
         self.logger_queue = None
         self.lit_api = lit_api
         self.enable_shutdown_api = enable_shutdown_api
         self.workers_per_device = workers_per_device
+        self._workers_per_device_by_api_path = self._resolve_workers_per_device_config(workers_per_device)
         self.max_payload_size = max_payload_size
         self.model_metadata = model_metadata
         self._connector = _Connector(accelerator=accelerator, devices=devices)
@@ -774,8 +838,11 @@ class LitServer:
         self.litapi_request_queues = {}
         self._shutdown_event: Optional[mp.Event] = None
         self.uvicorn_graceful_timeout = 30
-        self.restart_workers = False
+        self.restart_workers = restart_workers or False
+        self.monitor_internal = 2
         self.mcp_server = None
+
+        self._monitor_workers = True
 
         accelerator = self._connector.accelerator
         devices = self._connector.devices
@@ -787,9 +854,14 @@ class LitServer:
                 device_list = range(devices)
             self.devices = [self.device_identifiers(accelerator, device) for device in device_list]
 
-        self.inference_workers_config = self.devices * self.workers_per_device
         self.transport_config = TransportConfig(transport_config="zmq" if self.use_zmq else "mp")
         self.register_endpoints()
+        # register middleware
+        self._register_middleware()
+
+    def _inference_workers_config_for_api(self, api_path: str):
+        wpd = self._workers_per_device_by_api_path[api_path]
+        return self.devices * wpd
 
     def launch_inference_worker(self, lit_api: LitAPI):
         specs = [lit_api.spec] if lit_api.spec else []
@@ -802,7 +874,10 @@ class LitServer:
 
         process_list = []
         endpoint = lit_api.api_path.split("/")[-1]
-        for worker_id, device in enumerate(self.inference_workers_config):
+
+        inference_workers_config = self._inference_workers_config_for_api(lit_api.api_path)
+
+        for worker_id, device in enumerate(inference_workers_config):
             if len(device) == 1:
                 device = device[0]
 
@@ -819,12 +894,49 @@ class LitServer:
                     self._transport,
                     self.workers_setup_status,
                     self._callback_runner,
+                    self.restart_workers,
                 ),
                 name="inference-worker",
             )
             process.start()
             process_list.append(process)
         return process_list
+
+    def launch_single_inference_worker(self, lit_api: LitAPI, worker_id: int):
+        specs = [lit_api.spec] if lit_api.spec else []
+        for spec in specs:
+            # Objects of Server class are referenced (not copied)
+            logging.debug(f"shallow copy for Server is created for for spec {spec}")
+            server_copy = copy.copy(self)
+            del server_copy.app, server_copy.transport_config, server_copy.litapi_connector
+            spec.setup(server_copy)
+
+        inference_workers_config = self._inference_workers_config_for_api(lit_api.api_path)
+        device = inference_workers_config[worker_id]
+        endpoint = lit_api.api_path.split("/")[-1]
+        if len(device) == 1:
+            device = device[0]
+
+        self.workers_setup_status[f"{endpoint}_{worker_id}"] = WorkerSetupStatus.STARTING
+
+        ctx = mp.get_context("spawn")
+        process = ctx.Process(
+            target=inference_worker,
+            args=(
+                lit_api,
+                device,
+                worker_id,
+                self._get_request_queue(lit_api.api_path),
+                self._transport,
+                self.workers_setup_status,
+                self._callback_runner,
+                self.restart_workers,
+            ),
+            name="inference-worker",
+        )
+
+        process.start()
+        return process
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI):
@@ -833,7 +945,7 @@ class LitServer:
         if not hasattr(self, "_transport") or not self._transport:
             raise RuntimeError(
                 "Response queues have not been initialized. "
-                "Please make sure to call the 'launch_inference_worker' method of "
+                "Please make sure to call the 'launch_inference_workers' method of "
                 "the LitServer class to initialize the response queues."
             )
 
@@ -893,25 +1005,43 @@ class LitServer:
             data_available.clear()
 
     @property
+    def _internal_paths(self) -> list[str]:
+        """Paths of LitServe's own endpoints (not user inference requests)."""
+        paths = ["/", "/metrics", self.healthcheck_path, self.info_path]
+        if self.enable_shutdown_api:
+            paths.append(self._shutdown_path)
+        return paths
+
+    @property
     def active_requests(self):
         if self.track_requests and self.active_counters:
             return sum(counter.value for counter in self.active_counters)
         return None
 
     def _register_internal_endpoints(self):
-        workers_ready = False
-
         @self.app.get("/", dependencies=[Depends(self.setup_auth())])
         async def index(request: Request) -> Response:
             return Response(content="litserve running")
 
         @self.app.get(self.healthcheck_path, dependencies=[Depends(self.setup_auth())])
         async def health(request: Request) -> Response:
-            nonlocal workers_ready
-            if not workers_ready:
-                workers_ready = all(v == WorkerSetupStatus.READY for v in self.workers_setup_status.values())
+            workers_ready = bool(self.workers_setup_status) and all(
+                v == WorkerSetupStatus.READY for v in self.workers_setup_status.values()
+            )
 
-            lit_api_health_status = all(lit_api.health() for lit_api in self.litapi_connector)
+            lit_api_health_status = True
+            for lit_api in self.litapi_connector:
+                try:
+                    result = lit_api.health()
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if not result:
+                        lit_api_health_status = False
+                        break
+                except Exception:
+                    logger.exception(f"Health check failed for {lit_api.__class__.__name__}")
+                    lit_api_health_status = False
+                    break
             if workers_ready and lit_api_health_status:
                 return Response(content="ok", status_code=200)
 
@@ -946,6 +1076,7 @@ class LitServer:
 
     def register_endpoints(self):
         self._register_internal_endpoints()
+
         for lit_api in self.litapi_connector:
             decode_request_signature = inspect.signature(lit_api.decode_request)
             encode_response_signature = inspect.signature(lit_api.encode_response)
@@ -964,15 +1095,26 @@ class LitServer:
 
     def _register_api_endpoints(self, lit_api: LitAPI, request_type, response_type):
         """Register endpoint routes for the FastAPI app."""
-
         self._callback_runner.trigger_event(EventTypes.ON_SERVER_START.value, litserver=self)
 
         # Create handlers
         handler = StreamingRequestHandler(lit_api, self) if lit_api.stream else RegularRequestHandler(lit_api, self)
 
         # Create endpoint function
-        async def endpoint_handler(request: request_type) -> response_type:
-            return await handler.handle_request(request, request_type)
+        if request_type == Request:
+
+            async def endpoint_handler(request: Request) -> response_type:
+                return await handler.handle_request(request, request_type, headers=dict(request.headers))
+
+        else:
+            # `request` is the parsed model, so headers come from `raw_request`. It is None when MCP calls this
+            # handler directly. Keep the bare `Request` annotation: FastAPI rejects `Optional[Request]`.
+            async def endpoint_handler(
+                request: request_type,
+                raw_request: Request = None,  # type: ignore
+            ) -> response_type:
+                headers = dict(raw_request.headers) if raw_request is not None else {}
+                return await handler.handle_request(request, request_type, headers=headers)
 
         # Register endpoint
         if not lit_api.spec:
@@ -980,23 +1122,22 @@ class LitServer:
                 lit_api.api_path,
                 endpoint_handler,
                 methods=["POST"],
-                dependencies=[Depends(self.setup_auth())],
+                dependencies=[Depends(self.setup_auth(lit_api))],
             )
 
         # Handle specs
         self._register_spec_endpoints(lit_api)
 
-        # Register middleware
-        self._register_middleware()
-
     def _register_spec_endpoints(self, lit_api: LitAPI):
         specs = [lit_api.spec] if lit_api.spec else []
         for spec in specs:
             spec: LitSpec
+            # Set the server reference for callback triggering in spec endpoints
+            spec._server = self
             # TODO check that path is not clashing
             for path, endpoint, methods in spec.endpoints:
                 self.app.add_api_route(
-                    path, endpoint=endpoint, methods=methods, dependencies=[Depends(self.setup_auth())]
+                    path, endpoint=endpoint, methods=methods, dependencies=[Depends(self.setup_auth(lit_api))]
                 )
 
     def _register_middleware(self):
@@ -1050,7 +1191,7 @@ class LitServer:
     def _perform_graceful_shutdown(
         self,
         manager: mp.Manager,
-        uvicorn_workers: List[Union[mp.Process, threading.Thread]],
+        uvicorn_workers: dict[str, Union[mp.Process, threading.Thread]],
         shutdown_reason: str = "normal",
     ):
         """Encapsulates the graceful shutdown logic."""
@@ -1064,8 +1205,8 @@ class LitServer:
             self._transport.close(send_sentinel=True)
 
         # terminate Uvicorn server workers tracked by LitServe (the master processes/threads)
-        if uvicorn_workers:
-            for i, uw in enumerate(uvicorn_workers):
+        if len(uvicorn_workers) > 0:
+            for i, uw in uvicorn_workers.items():
                 uvicorn_pid = uw.ident if isinstance(uw, threading.Thread) else uw.pid
                 uvicorn_name = uw.name
 
@@ -1102,6 +1243,42 @@ class LitServer:
                 logger.error(f"Error while terminating worker {worker_name} (PID: {worker_pid}): {e}")
 
         manager.shutdown()
+
+    def _resolve_workers_per_device_config(self, workers_per_device):
+        """Resolve workers_per_device into a dict[api_path, workers_per_device_int]."""
+        api_paths = [api.api_path for api in self.litapi_connector]
+
+        if isinstance(workers_per_device, int):
+            if workers_per_device < 1:
+                raise ValueError("workers_per_device must be >= 1")
+            return dict.fromkeys(api_paths, workers_per_device)
+
+        if isinstance(workers_per_device, (list, tuple)):
+            if len(workers_per_device) != len(api_paths):
+                raise ValueError(
+                    f"workers_per_device list length must match number of APIs \n"
+                    f"({len(api_paths)}), got {len(workers_per_device)}"
+                )
+            cfg = {}
+            for p, w in zip(api_paths, workers_per_device):
+                if not isinstance(w, int) or w < 1:
+                    raise ValueError("workers_per_device values must be integers >= 1")
+                cfg[p] = w
+            return cfg
+
+        if isinstance(workers_per_device, Mapping):
+            unknown = sorted(set(workers_per_device.keys()) - set(api_paths))
+            if unknown:
+                raise ValueError(f"workers_per_device contains unknown api_path values: {unknown} (unknown api_path)")
+            cfg = {}
+            for p in api_paths:
+                w = workers_per_device.get(p, 1)
+                if not isinstance(w, int) or w < 1:
+                    raise ValueError("workers_per_device values must be integers >= 1")
+                cfg[p] = w
+            return cfg
+
+        raise TypeError("workers_per_device must be an int, a list/tuple of ints, or a mapping of api_path -> int")
 
     def run(
         self,
@@ -1308,7 +1485,10 @@ class LitServer:
         sockets = [config.bind_socket()]
 
         if num_api_servers is None:
-            num_api_servers = len(self.inference_workers_config)
+            total_workers = 0
+            for lit_api in self.litapi_connector:
+                total_workers += len(self._inference_workers_config_for_api(lit_api.api_path))
+            num_api_servers = total_workers
 
         if num_api_servers < 1:
             raise ValueError("num_api_servers must be greater than 0")
@@ -1331,14 +1511,19 @@ class LitServer:
         self.verify_worker_status()
 
         shutdown_reason = "normal"
-        uvicorn_workers = []
+        uvicorn_workers = {}
         try:
             uvicorn_workers = self._start_server(
                 port, num_api_servers, log_level, sockets, api_server_worker_type, **kwargs
             )
-            print(f"Swagger UI is available at http://0.0.0.0:{port}/docs")
 
-            self._start_worker_monitoring(manager, uvicorn_workers)
+            if not self._disable_openapi_url:
+                # Windows can't open http://0.0.0.0 in a browser
+                display_host = "127.0.0.1" if sys.platform == "win32" else host
+                logger.info(f"Swagger UI is available at http://{display_host}:{port}/docs")
+
+            if self._monitor_workers:
+                self._start_worker_monitoring(manager, uvicorn_workers)
 
             self._shutdown_event.wait()
 
@@ -1349,10 +1534,16 @@ class LitServer:
             self._perform_graceful_shutdown(manager, uvicorn_workers, shutdown_reason)
 
     def _prepare_app_run(self, app: FastAPI):
-        # Add middleware to count active requests
-        active_counter = mp.Value("i", 0, lock=True)
-        self.active_counters.append(active_counter)
-        app.add_middleware(RequestCountMiddleware, active_counter=active_counter)
+        if self.track_requests:
+            # create a copy of the middleware list
+            app.user_middleware = list(app.user_middleware)
+
+            # Add middleware to count active requests
+            active_counter = mp.Value("i", 0, lock=True)
+            self.active_counters.append(active_counter)
+            app.add_middleware(
+                RequestCountMiddleware, active_counter=active_counter, excluded_paths=self._internal_paths
+            )
 
     def _start_server(self, port, num_uvicorn_servers, log_level, sockets, uvicorn_worker_type, **kwargs):
         workers = []
@@ -1388,27 +1579,32 @@ class LitServer:
                 # https://github.com/encode/uvicorn/pull/802
                 uvicorn_config.workers = num_uvicorn_servers
 
-            server = uvicorn.Server(config=uvicorn_config)
+            server = _Server(config=uvicorn_config)
             if uvicorn_worker_type == "process":
                 ctx = mp.get_context("fork")
-                w = ctx.Process(target=server.run, args=(sockets,), name=f"LitServer-{response_queue_id}")
+                w = ctx.Process(
+                    target=server.run, args=(response_queue_id, sockets), name=f"LitServer-{response_queue_id}"
+                )
             elif uvicorn_worker_type == "thread":
-                w = threading.Thread(target=server.run, args=(sockets,), name=f"LitServer-{response_queue_id}")
+                w = threading.Thread(
+                    target=server.run, args=(response_queue_id, sockets), name=f"LitServer-{response_queue_id}"
+                )
             else:
                 raise ValueError("Invalid value for api_server_worker_type. Must be 'process' or 'thread'")
             w.start()
             workers.append(w)
-        return workers
+        return dict(enumerate(workers))
 
-    def setup_auth(self):
-        if hasattr(self.lit_api, "authorize") and callable(self.lit_api.authorize):
-            return self.lit_api.authorize
-        if LIT_SERVER_API_KEY:
+    def setup_auth(self, lit_api: LitAPI | None = None):
+        target = lit_api or self.lit_api
+        if hasattr(target, "authorize") and callable(target.authorize):
+            return target.authorize
+        if os.environ.get("LIT_SERVER_API_KEY"):
             return api_key_auth
         return no_auth
 
     def shutdown_api_key_auth(self, shutdown_api_key: str = Depends(oauth2_scheme)):
-        if not SHUTDOWN_API_KEY or shutdown_api_key != SHUTDOWN_API_KEY:
+        if not _keys_match(shutdown_api_key, self._shutdown_api_key):
             raise HTTPException(
                 status_code=401,
                 detail="Invalid Bearer token for Shutdown API."
@@ -1418,21 +1614,70 @@ class LitServer:
     def _start_worker_monitoring(
         self,
         manager: mp.Manager,
-        uvicorn_workers: List[Union[mp.Process, threading.Thread]],
+        uvicorn_workers: dict[str, Union[mp.Process, threading.Thread]],
     ):
         def monitor():
-            while not self._shutdown_event.is_set():
-                for proc in self.inference_workers:
-                    if proc.is_alive():
-                        continue
+            try:
+                while not self._shutdown_event.is_set():
+                    broken_workers = {}
 
-                    if not self.restart_workers:
-                        logger.error(f"⚠️ Worker {proc.name} died; shutting down")
-                        self._perform_graceful_shutdown(manager, uvicorn_workers, f"⚠️ Worker {proc.name} died)")
-                        return
+                    for i, proc in enumerate(self.inference_workers):
+                        if proc.is_alive():
+                            continue
 
-                    # TODO: Handle restarting failed workers
-                time.sleep(5)
+                        if not self.restart_workers:
+                            logger.error(f"⚠️ Worker {proc.name} died; shutting down")
+                            self._perform_graceful_shutdown(manager, uvicorn_workers, f"⚠️ Worker {proc.name} died)")
+                            return
+
+                        broken_workers[i] = proc
+
+                    for idx, proc in broken_workers.items():
+                        lit_api_id = 0
+                        worker_id = 0
+                        count = 0
+                        found = False
+
+                        for i, lit_api in enumerate(self.litapi_connector):
+                            workers_conf = self._inference_workers_config_for_api(lit_api.api_path)
+                            num_workers_for_api = len(workers_conf)
+
+                            if idx < count + num_workers_for_api:
+                                lit_api_id = i
+                                worker_id = idx - count
+                                found = True
+                                break
+                            count += num_workers_for_api
+
+                        if not found:
+                            logger.error(f"Could not map worker index {idx} to an API.")
+                            continue
+
+                        for uid, resp in self.response_buffer.items():
+                            if resp.worker_id is None or resp.worker_id != worker_id:
+                                continue
+
+                            # Check whether the event has already been set
+                            if resp.event.is_set():
+                                continue
+
+                            resp.response = (None, LitAPIStatus.ERROR)
+
+                            if resp.response_queue is not None:
+                                resp.response_queue.append((None, LitAPIStatus.ERROR))
+
+                            resp.event.set()
+                            logger.info(f"[monitoring] Marked {uid} set")
+
+                        logger.info(f"[monitoring] Worker {worker_id} is dead. Restarting it")
+                        lit_api = self.litapi_connector.lit_apis[lit_api_id]
+                        self.inference_workers[idx] = self.launch_single_inference_worker(lit_api, worker_id)
+                        logger.info(f"[monitoring] Worker {worker_id} has been started.")
+
+                    time.sleep(self.monitor_internal)
+
+            except Exception:
+                logger.exception("Monitoring worker crashed")
 
         t = threading.Thread(target=monitor, daemon=True, name="litserve-monitoring")
         t.start()

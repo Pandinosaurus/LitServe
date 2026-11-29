@@ -16,8 +16,9 @@ import inspect
 import json
 import warnings
 from abc import ABC
+from collections.abc import Awaitable, Callable
 from queue import Queue
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from pydantic import BaseModel
 
@@ -147,7 +148,6 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
         enable_async: bool = False,
     ):
         """Initialize LitAPI with configuration options."""
-
         if max_batch_size <= 0:
             raise ValueError("max_batch_size must be greater than 0")
 
@@ -246,13 +246,23 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
         pass
 
     def decode_request(self, request, **kwargs):
-        """Convert the request payload to your model input."""
+        """Convert the request payload to your model input.
+
+        Add a context argument, decode_request(self, request, context), to also get the request context. The HTTP
+        request headers are available as context["headers"], with lower-cased names. The argument must be named context.
+
+        """
         if self._spec:
             return self._spec.decode_request(request, **kwargs)
         return request
 
     def batch(self, inputs):
-        """Convert a list of inputs to a batched input."""
+        """Convert a list of inputs to a batched input.
+
+        Add a context argument, batch(self, inputs, context), to also get the request context: one dict per input, in
+        the same order. The argument must be named context.
+
+        """
         # consider assigning an implementation when starting server
         # to avoid the runtime cost of checking (should be negligible)
         if hasattr(inputs[0], "__torch_function__"):
@@ -267,13 +277,39 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
         return inputs
 
     def predict(self, x, **kwargs):
-        """Run the model on the input and return or yield the output."""
+        """Run the model on the input and return or yield the output.
+
+        When batching is enabled (max_batch_size > 1), this method receives
+        a batched input and must return a list-like structure where each element
+        corresponds to one input in the batch.
+
+        Returns:
+            For non-batched mode: Single prediction output
+            For batched mode: List, tuple, or array with one output per input
+
+        """
         raise NotImplementedError("predict is not implemented")
 
     def _unbatch_no_stream(self, output):
         if isinstance(output, str):
             warnings.warn(
                 "The 'predict' method returned a string instead of a list of predictions. "
+                "When batching is enabled, 'predict' must return a list to handle multiple inputs correctly. "
+                "Please update the 'predict' method to return a list of predictions to avoid unexpected behavior.",
+                UserWarning,
+            )
+        elif isinstance(output, dict):
+            warnings.warn(
+                "The 'predict' method returned a dict instead of a list of predictions. "
+                "When batching is enabled, 'predict' must return a list to handle multiple inputs correctly. "
+                "For example, return [{'class_A': 0.2, 'class_B': 0.8}, {'class_A': 0.5, 'class_B': 0.5}] "
+                "instead of {'class_A': [0.2, 0.5], 'class_B': [0.8, 0.5]}. "
+                "Please update the 'predict' method to return a list of predictions to avoid unexpected behavior.",
+                UserWarning,
+            )
+        elif isinstance(output, set):
+            warnings.warn(
+                "The 'predict' method returned a set instead of a list of predictions. "
                 "When batching is enabled, 'predict' must return a list to handle multiple inputs correctly. "
                 "Please update the 'predict' method to return a list of predictions to avoid unexpected behavior.",
                 UserWarning,
@@ -285,7 +321,29 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
             yield list(output)
 
     def unbatch(self, output):
-        """Convert a batched output to a list of outputs."""
+        """Convert a batched output to a list of outputs.
+
+        When using batching, the predict method should return a list-like structure
+        (list, tuple, or array) where each element corresponds to one input.
+
+        For example, for a batch of 2 inputs, predict should return:
+            [output1, output2]  # Correct
+
+        Not:
+            {"key1": [val1, val2], "key2": [val3, val4]}  # Incorrect
+
+        If you need to return dictionaries, return a list of dicts:
+            [{"key1": val1, "key2": val3}, {"key1": val2, "key2": val4}]  # Correct
+
+        Add a context argument to also get the request context, one dict per request in the same
+        order as the outputs:
+
+            def unbatch(self, output, context):
+                return [ctx["input"] for ctx in context]
+
+        The argument must be named context.
+
+        """
         if self._default_unbatch is None:
             raise ValueError(
                 "Default implementation for `LitAPI.unbatch` method was not found. "
@@ -340,7 +398,6 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
 
     def set_logger_queue(self, queue: Queue):
         """Set the queue for logging events."""
-
         self._logger_queue = queue
 
     def log(self, key, value):
@@ -360,14 +417,17 @@ class LitAPI(ABC, metaclass=_TimedInitMeta):
     def has_capacity(self) -> bool:
         raise NotImplementedError("has_capacity is not implemented")
 
-    def health(self) -> bool:
+    def health(self) -> Union[bool, Awaitable[bool]]:
         """Check the additional health status of the API.
 
         This method is used in the /health endpoint of the server to determine the health status.
         Users can extend this method to include additional health checks specific to their application.
 
+        The default implementation is synchronous but users may optionally implement an
+        ``async`` version which will be awaited by :class:`~litserve.server.LitServer`.
+
         Returns:
-            bool: True if the API is healthy, False otherwise.
+            bool: ``True`` if the API is healthy, ``False`` otherwise.
 
         """
         return True

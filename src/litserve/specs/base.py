@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import abstractmethod
-from typing import TYPE_CHECKING, AsyncGenerator, Callable, Generator, List, Optional, Union
+from collections.abc import AsyncGenerator, Callable, Generator
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     from litserve import LitAPI, LitServer
@@ -30,6 +31,12 @@ class LitSpec:
         self.request_queue = None
         self.response_queue_id = None
 
+    def __getstate__(self):
+        """Exclude _server from pickling as it contains unpickleable objects."""
+        state = self.__dict__.copy()
+        state["_server"] = None
+        return state
+
     @property
     def stream(self):
         return False
@@ -43,7 +50,7 @@ class LitSpec:
         self.request_queue = server._get_request_queue(self.api_path)
         self.data_streamer = server.data_streamer
 
-    def add_endpoint(self, path: str, endpoint: Callable, methods: List[str]):
+    def add_endpoint(self, path: str, endpoint: Callable, methods: list[str]):
         """Register an endpoint in the spec."""
         self._endpoints.append((path, endpoint, methods))
 
@@ -52,12 +59,12 @@ class LitSpec:
         return self._endpoints.copy()
 
     @abstractmethod
-    def decode_request(self, request, meta_kwargs):
+    def decode_request(self, request, context_kwargs) -> Any:
         """Convert the request payload to your model input."""
         pass
 
     @abstractmethod
-    def encode_response(self, output, meta_kwargs):
+    def encode_response(self, output, context_kwargs) -> Any:
         """Convert the model output to a response payload.
 
         To enable streaming, it should yield the output.

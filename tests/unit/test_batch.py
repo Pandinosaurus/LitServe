@@ -14,7 +14,7 @@
 import asyncio
 import time
 from queue import Queue
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 import torch
@@ -28,6 +28,7 @@ from litserve import LitAPI, LitServer
 from litserve.callbacks import CallbackRunner
 from litserve.loops.base import _SENTINEL_VALUE, _StopLoopError, collate_requests
 from litserve.loops.simple_loops import BatchedLoop
+from litserve.test_examples import SimpleBatchedAPI
 from litserve.transport.base import MessageTransport
 from litserve.utils import LoopResponseType, wrap_litserve_start
 
@@ -93,9 +94,10 @@ async def test_batched():
     server = LitServer(api, accelerator="cpu", devices=1, timeout=10)
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response1 = ac.post("/predict", json={"input": 4.0})
             response2 = ac.post("/predict", json={"input": 5.0})
             response1, response2 = await asyncio.gather(response1, response2)
@@ -111,9 +113,10 @@ async def test_unbatched():
     api.pre_setup(spec=None)
     server = LitServer(api, accelerator="cpu", devices=1, timeout=10)
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response1 = ac.post("/predict", json={"input": 4.0})
             response2 = ac.post("/predict", json={"input": 5.0})
             response1, response2 = await asyncio.gather(response1, response2)
@@ -149,16 +152,22 @@ def test_max_batch_size_warning():
         SimpleBatchLitAPI()
 
     # Test no warnings are raised when max_batch_size is set and max_batch_size is not set
-    with pytest.raises(pytest.fail.Exception), pytest.warns(
-        UserWarning,
-        match=warning,
+    with (
+        pytest.raises(pytest.fail.Exception),
+        pytest.warns(
+            UserWarning,
+            match=warning,
+        ),
     ):
         SimpleBatchLitAPI(max_batch_size=2)
 
     # Test no warning is set when LitAPI doesn't implement batch and unbatch
-    with pytest.raises(pytest.fail.Exception), pytest.warns(
-        UserWarning,
-        match=warning,
+    with (
+        pytest.raises(pytest.fail.Exception),
+        pytest.warns(
+            UserWarning,
+            match=warning,
+        ),
     ):
         SimpleTorchAPI()
 
@@ -199,8 +208,8 @@ class FakeTransport(MessageTransport):
 def test_batched_loop():
     requests_queue = Queue()
     response_queue_id = 0
-    requests_queue.put((response_queue_id, "uuid-1234", time.monotonic(), {"input": 4.0}))
-    requests_queue.put((response_queue_id, "uuid-1235", time.monotonic(), {"input": 5.0}))
+    requests_queue.put((response_queue_id, "uuid-1234", time.monotonic(), {"input": 4.0}, {}))
+    requests_queue.put((response_queue_id, "uuid-1235", time.monotonic(), {"input": 5.0}, {}))
     requests_queue.put(_SENTINEL_VALUE)
 
     lit_api_mock = MagicMock()
@@ -214,6 +223,7 @@ def test_batched_loop():
     lit_api_mock.encode_response = MagicMock(side_effect=lambda x: {"output": x})
 
     loop = BatchedLoop()
+    loop._restart_workers = True
     transport = FakeTransport()
     loop.run_batched_loop(
         lit_api_mock,
@@ -222,9 +232,9 @@ def test_batched_loop():
         callback_runner=NOOP_CB_RUNNER,
     )
 
-    assert len(transport.responses) == 2, "response queue should have 2 responses"
-    assert transport.responses[0] == ("uuid-1234", ({"output": 16.0}, "OK", LoopResponseType.REGULAR))
-    assert transport.responses[1] == ("uuid-1235", ({"output": 25.0}, "OK", LoopResponseType.REGULAR))
+    assert len(transport.responses) == 4, "response queue should have 4 responses"
+    assert transport.responses[2] == ("uuid-1234", ({"output": 16.0}, "OK", LoopResponseType.REGULAR, ANY))
+    assert transport.responses[3] == ("uuid-1235", ({"output": 25.0}, "OK", LoopResponseType.REGULAR, ANY))
 
     lit_api_mock.batch.assert_called_once()
     lit_api_mock.batch.assert_called_once_with([4.0, 5.0])
@@ -236,9 +246,9 @@ def test_batched_loop():
     [
         pytest.param(0, 2),
         pytest.param(0, 1000),
-        pytest.param(0.1, 2),
+        pytest.param(0.5, 2),
         pytest.param(1000, 2),
-        pytest.param(0.1, 1000),
+        pytest.param(0.5, 1000),
     ],
 )
 def test_collate_requests(batch_timeout, batch_size):
@@ -246,8 +256,9 @@ def test_collate_requests(batch_timeout, batch_size):
     api.request_timeout = 5
     request_queue = Queue()
     for i in range(batch_size):
-        request_queue.put((i, f"uuid-abc-{i}", time.monotonic(), i))  # response_queue_id, uid, timestamp, x_enc
-    payloads, timed_out_uids = collate_requests(api, request_queue)
+        # response_queue_id, uid, timestamp, x_enc, headers
+        request_queue.put((i, f"uuid-abc-{i}", time.monotonic(), i, {}))
+    payloads, timed_out_uids = collate_requests(MagicMock(), api, request_queue, MagicMock())
     assert len(payloads) == batch_size, f"Should have {batch_size} payloads, got {len(payloads)}"
     assert len(timed_out_uids) == 0, "No timed out uids"
 
@@ -258,7 +269,7 @@ def test_collate_requests_sentinel():
     request_queue = Queue()
     request_queue.put(_SENTINEL_VALUE)
     with pytest.raises(_StopLoopError, match="Received sentinel value, stopping loop"):
-        collate_requests(api, request_queue)
+        collate_requests(MagicMock(), api, request_queue, MagicMock())
 
 
 class BatchSizeMismatchAPI(SimpleBatchLitAPI):
@@ -278,9 +289,10 @@ async def test_batch_size_mismatch():
     server = LitServer(api, accelerator="cpu", devices=1, timeout=10)
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response1 = ac.post("/predict", json={"input": 4.0})
             response2 = ac.post("/predict", json={"input": 5.0})
             response1, response2 = await asyncio.gather(response1, response2)
@@ -288,3 +300,52 @@ async def test_batch_size_mismatch():
         assert response2.status_code == 500
         assert response1.json() == {"detail": "Batch size mismatch"}, "unbatch a list of length 1 when batch size is 2"
         assert response2.json() == {"detail": "Batch size mismatch"}, "unbatch a list of length 1 when batch size is 2"
+
+
+def test_batch_predict_dict_warning():
+    """Test that a warning is raised when predict returns a dict instead of a list."""
+    api = SimpleBatchedAPI(max_batch_size=2, batch_timeout=0.1)
+    api.request_timeout = 30
+    api.pre_setup(spec=None)
+
+    # Mock predict to return a dict with lists as values
+    # This simulates the edge case: dict with 2 keys when batch size is 2
+    api.predict = MagicMock(return_value={"class_A": [0.2, 0.3], "class_B": [0.8, 0.7]})
+
+    mock_input = torch.tensor([[1.0], [2.0]])
+
+    # Simulate the behavior in run_batched_loop
+    y = api.predict(mock_input)
+    with pytest.warns(
+        UserWarning,
+        match="The 'predict' method returned a dict instead of a list of predictions.",
+    ):
+        outputs = api.unbatch(y)
+    # When list() is called on a dict, it returns the keys
+    # So outputs would be ["class_A", "class_B"] which has the same length as num_inputs
+    # This is the edge case we're warning about
+    assert outputs == ["class_A", "class_B"]
+
+
+def test_batch_predict_set_warning():
+    """Test that a warning is raised when predict returns a set instead of a list."""
+    api = SimpleBatchedAPI(max_batch_size=2, batch_timeout=0.1)
+    api.request_timeout = 30
+    api.pre_setup(spec=None)
+
+    # Mock predict to return a set
+    # This simulates the edge case: set with 2 elements when batch size is 2
+    api.predict = MagicMock(return_value={1, 2})
+
+    mock_input = torch.tensor([[1.0], [2.0]])
+
+    # Simulate the behavior in run_batched_loop
+    y = api.predict(mock_input)
+    with pytest.warns(
+        UserWarning,
+        match="The 'predict' method returned a set instead of a list of predictions.",
+    ):
+        outputs = api.unbatch(y)
+    # When list() is called on a set, the order is arbitrary
+    # This could lead to incorrect results
+    assert len(outputs) == 2

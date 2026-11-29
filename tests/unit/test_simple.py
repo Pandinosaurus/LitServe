@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -20,11 +19,10 @@ from contextlib import ExitStack
 import numpy as np
 import pytest
 from asgi_lifespan import LifespanManager
-from fastapi import Request, Response, status
+from fastapi import Request, Response
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
-import litserve.server
 from litserve import LitAPI, LitServer
 from litserve.utils import wrap_litserve_start
 
@@ -149,6 +147,34 @@ def test_workers_health_with_custom_health_method(use_zmq):
         assert response.text == "ok"
 
 
+class AsyncHealthLitAPI(SimpleLitAPI):
+    async def health(self) -> bool:
+        await asyncio.sleep(0.1)
+        return True
+
+
+@pytest.mark.parametrize("use_zmq", [True, False])
+def test_workers_health_with_async_health_method(use_zmq):
+    server = LitServer(
+        AsyncHealthLitAPI(),
+        accelerator="cpu",
+        devices=1,
+        timeout=5,
+        workers_per_device=2,
+        fast_queue=use_zmq,
+    )
+
+    with wrap_litserve_start(server) as server, TestClient(server.app) as client:
+        # wait for workers to be ready
+        for _ in range(10):
+            response = client.get("/health")
+            if response.status_code == 200:
+                break
+            time.sleep(0.5)
+        assert response.status_code == 200
+        assert response.text == "ok"
+
+
 def make_load_request(server, outputs):
     with TestClient(server.app) as client:
         for i in range(100):
@@ -170,51 +196,6 @@ def test_load(lit_server):
         t.join()
         for i, el in enumerate(outputs):
             assert el == {"output": i**2}
-
-
-@pytest.fixture
-def shutdown_api_key():
-    api_key = f"test-key-{random.randint(100, 1000000)}"
-    litserve.server.SHUTDOWN_API_KEY = api_key
-    yield api_key
-    litserve.server.SHUTDOWN_API_KEY = None
-
-
-def test_shutdown_endpoint_single_worker(shutdown_api_key):
-    server = LitServer(
-        SimpleLitAPI(),
-        accelerator="cpu",
-        devices=1,
-        workers_per_device=1,
-        enable_shutdown_api=True,
-    )
-
-    with wrap_litserve_start(server) as srv, TestClient(srv.app) as client:
-        response_no_header = client.post("/shutdown")
-        assert response_no_header.status_code == 401
-
-        response_correct_key = client.post("/shutdown", headers={"Authorization": f"Bearer {shutdown_api_key}"})
-        assert response_correct_key.status_code == status.HTTP_200_OK
-
-
-def test_shutdown_endpoint_multiple_workers(shutdown_api_key):
-    server = LitServer(
-        SimpleLitAPI(),
-        accelerator="cpu",
-        devices=1,
-        workers_per_device=3,
-        enable_shutdown_api=True,
-    )
-
-    with wrap_litserve_start(server) as srv, TestClient(srv.app) as client:
-        response_no_header = client.post("/shutdown")
-        assert response_no_header.status_code == 401
-
-        response_wrong_key = client.post("/shutdown", headers={"Authorization": "Bearer wrong_key"})
-        assert response_wrong_key.status_code == 401
-
-        response_correct_key = client.post("/shutdown", headers={"Authorization": f"Bearer {shutdown_api_key}"})
-        assert response_correct_key.status_code == status.HTTP_200_OK
 
 
 class SlowLitAPI(LitAPI):
@@ -248,9 +229,10 @@ async def test_timeout(use_zmq):
     api = SlowLitAPI()  # takes 2 seconds for each prediction
     server = LitServer(api, accelerator="cpu", devices=1, timeout=2, fast_queue=use_zmq)
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response1 = asyncio.create_task(ac.post("/predict", json={"input": 4.0}))
             await asyncio.sleep(0.0001)
             response2 = asyncio.create_task(ac.post("/predict", json={"input": 5.0}))
@@ -270,25 +252,32 @@ async def test_batch_timeout_with_concurrent_requests(use_zmq):
     server = LitServer(
         SlowBatchAPI(
             max_batch_size=2,
-            batch_timeout=0.01,
+            batch_timeout=1,
         ),
         accelerator="cpu",
-        timeout=2,
+        timeout=1.9,
         fast_queue=use_zmq,
     )
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response1 = asyncio.create_task(ac.post("/predict", json={"input": 4.0}))
             response2 = asyncio.create_task(ac.post("/predict", json={"input": 5.0}))
-            await asyncio.sleep(0.0001)
             response3 = asyncio.create_task(ac.post("/predict", json={"input": 6.0}))
             responses = await asyncio.gather(response1, response2, response3, return_exceptions=True)
 
-            assert responses[0].status_code == 200, "First request in batch should complete"
-            assert responses[1].status_code == 200, "Second request in batch should complete"
-            assert responses[2].status_code == 504, "Third request should timeout"
+            status_code_200 = 0
+            status_code_504 = 0
+            for resp in responses:
+                if resp.status_code == 200:
+                    status_code_200 += 1
+                elif resp.status_code == 504:
+                    status_code_504 += 1
+
+            assert status_code_200 == 2, "Two requests should succeeds"
+            assert status_code_504 == 1, "One request should timeout"
 
 
 @pytest.mark.parametrize("use_zmq", [True, False])

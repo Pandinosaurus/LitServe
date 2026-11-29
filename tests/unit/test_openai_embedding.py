@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import copy
 import time
 
@@ -40,9 +41,10 @@ async def test_openai_embedding_spec_with_single_input(openai_embedding_request_
     server = ls.LitServer(TestEmbedAPI(spec=spec))
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             resp = await ac.post("/v1/embeddings", json=openai_embedding_request_data, timeout=10)
             assert resp.status_code == 200, "Status code should be 200"
             assert resp.json()["object"] == "list", "Object should be list"
@@ -54,13 +56,16 @@ async def test_openai_embedding_spec_with_single_input(openai_embedding_request_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_path", ["/v1/embeddings", "/v2/embeddings"])
 async def test_openai_embedding_spec_with_custom_api_path(openai_embedding_request_data, api_path):
-    server = ls.LitServer([
-        TestEmbedAPI(spec=OpenAIEmbeddingSpec(), api_path=api_path),
-    ])
+    server = ls.LitServer(
+        [
+            TestEmbedAPI(spec=OpenAIEmbeddingSpec(), api_path=api_path),
+        ]
+    )
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             resp = await ac.post(api_path, json=openai_embedding_request_data, timeout=10)
             assert resp.status_code == 200, "Status code should be 200"
             assert resp.json()["object"] == "list", "Object should be list"
@@ -80,9 +85,10 @@ async def test_openai_embedding_spec_with_multiple_inputs(openai_embedding_reque
     spec = OpenAIEmbeddingSpec()
     server = ls.LitServer(TestEmbedAPI(spec=spec))
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             resp = await ac.post("/v1/embeddings", json=openai_embedding_request_data_array, timeout=10)
             assert resp.status_code == 200, (
                 f"Status code should be 200 but got {resp.status_code}, response: {resp.content}"
@@ -99,9 +105,10 @@ async def test_openai_embedding_spec_with_usage(openai_embedding_request_data):
     server = ls.LitServer(TestEmbedAPIWithUsage(spec=spec))
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             resp = await ac.post("/v1/embeddings", json=openai_embedding_request_data, timeout=10)
             assert resp.status_code == 200, "Status code should be 200"
             assert resp.json()["object"] == "list", "Object should be list"
@@ -127,9 +134,10 @@ async def test_openai_embedding_spec_with_non_dict_output(openai_embedding_reque
     server = ls.LitServer(TestEmbedAPIWithNonDictOutput(spec=ls.OpenAIEmbeddingSpec()))
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             with pytest.raises(ValueError, match="Expected response to be a dictionary"):
                 await ac.post("/v1/embeddings", json=openai_embedding_request_data, timeout=10)
 
@@ -139,11 +147,34 @@ async def test_openai_embedding_spec_with_missing_embeddings(openai_embedding_re
     server = ls.LitServer(TestEmbedAPIWithMissingEmbeddings(spec=OpenAIEmbeddingSpec()))
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             with pytest.raises(ValueError, match="The response does not contain the key 'embeddings'"):
                 await ac.post("/v1/embeddings", json=openai_embedding_request_data, timeout=10)
+
+
+class HeadersEmbedAPI(TestEmbedAPI):
+    def predict(self, x, context):
+        if context["headers"].get("x-request-id") != "req-1":
+            raise ValueError("missing x-request-id header")
+        return super().predict(x)
+
+
+@pytest.mark.asyncio
+async def test_openai_embedding_spec_request_headers_in_context(openai_embedding_request_data):
+    server = ls.LitServer(HeadersEmbedAPI(spec=OpenAIEmbeddingSpec()))
+
+    with wrap_litserve_start(server) as server:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
+            resp = await ac.post(
+                "/v1/embeddings", json=openai_embedding_request_data, headers={"X-Request-ID": "req-1"}, timeout=10
+            )
+            assert resp.status_code == 200, resp.text
 
 
 class TestOpenAIWithBatching(TestEmbedAPI):
@@ -158,9 +189,10 @@ async def test_openai_embedding_spec_with_batching(openai_embedding_request_data
     server = ls.LitServer(api)
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             # send concurrent requests
             req1 = copy.deepcopy(openai_embedding_request_data)
             req2 = copy.deepcopy(openai_embedding_request_data)
@@ -188,9 +220,10 @@ async def test_batching_with_client_side_batching(openai_embedding_request_data_
     server = ls.LitServer(api)
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             resp = await ac.post("/v1/embeddings", json=openai_embedding_request_data_array, timeout=10)
 
             assert resp.status_code == 400, "Cient side batching is not supported with dynamic batching"
@@ -199,3 +232,23 @@ async def test_batching_with_client_side_batching(openai_embedding_request_data_
                 == "The OpenAIEmbedding spec does not support dynamic batching when client-side batching is used. "
                 "To resolve this, either set `max_batch_size=1` or send a single input from the client."
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_data", ["openai_embedding_request_data", "openai_embedding_request_data_array"])
+async def test_openai_embedding_spec_with_base64_encoding(request_data, request):
+    request_data = {**request.getfixturevalue(request_data), "encoding_format": "base64"}
+    server = ls.LitServer(TestEmbedAPI(spec=OpenAIEmbeddingSpec()))
+
+    with wrap_litserve_start(server) as server:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
+            resp = await ac.post("/v1/embeddings", json=request_data, timeout=10)
+            assert resp.status_code == 200, "Status code should be 200"
+            for item in resp.json()["data"]:
+                embedding = item["embedding"]
+                assert isinstance(embedding, str), "Embedding should be a base64 string"
+                # OpenAI clients decode base64 embeddings as little-endian float32 vectors
+                assert len(np.frombuffer(base64.b64decode(embedding), dtype="<f4")) == 768

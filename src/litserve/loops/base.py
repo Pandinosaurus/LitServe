@@ -15,13 +15,12 @@ import asyncio
 import inspect
 import logging
 import os
-import pickle
 import signal
 import sys
 import time
 from abc import ABC
 from queue import Empty, Queue
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Optional, Union
 
 from starlette.formparsers import MultiPartParser
 
@@ -29,7 +28,7 @@ from litserve import LitAPI
 from litserve.callbacks import CallbackRunner
 from litserve.specs.base import LitSpec
 from litserve.transport.base import MessageTransport
-from litserve.utils import LitAPIStatus, LoopResponseType
+from litserve.utils import LitAPIStatus, LoopResponseType, dump_exception
 
 logger = logging.getLogger(__name__)
 # FastAPI writes form files to disk over 1MB by default, which prevents serialization by multiprocessing
@@ -38,10 +37,10 @@ MultiPartParser.max_file_size = sys.maxsize
 MultiPartParser.spool_max_size = sys.maxsize
 
 _DEFAULT_STOP_LOOP_MESSAGE = "Received sentinel value, stopping loop"
-_SENTINEL_VALUE = (None, None, None, None)
+_SENTINEL_VALUE = (None, None, None, None, None)
 
 
-def _inject_context(context: Union[List[dict], dict], func, *args, **kwargs):
+def _inject_context(context: Union[list[dict], dict], func, *args, **kwargs):
     sig = inspect.signature(func)
     if "context" in sig.parameters:
         return func(*args, **kwargs, context=context)
@@ -80,7 +79,7 @@ async def _handle_async_function(func, *args, **kwargs):
     return result
 
 
-async def _async_inject_context(context: Union[List[dict], dict], func, *args, **kwargs):
+async def _async_inject_context(context: Union[list[dict], dict], func, *args, **kwargs):
     sig = inspect.signature(func)
 
     # Determine if we need to inject context
@@ -97,9 +96,11 @@ class _StopLoopError(Exception):
 
 
 def collate_requests(
+    loop: "LitLoop",
     lit_api: LitAPI,
     request_queue: Queue,
-) -> Tuple[List, List]:
+    transport: MessageTransport,
+) -> tuple[list, list]:
     payloads = []
     timed_out_uids = []
     entered_at = time.monotonic()
@@ -112,11 +113,22 @@ def collate_requests(
                 request_data = request_queue.get_nowait()
                 if request_data == _SENTINEL_VALUE:
                     raise _StopLoopError()
-                response_queue_id, uid, timestamp, x_enc = request_data
+
+                response_queue_id, uid, timestamp, x_enc, headers = request_data
+
+                loop.put_response(
+                    transport=transport,
+                    response_queue_id=response_queue_id,
+                    uid=uid,
+                    response_data=(),
+                    status=LitAPIStatus.START,
+                    response_type=LoopResponseType.STREAMING if lit_api.stream else LoopResponseType.REGULAR,
+                )
+
                 if apply_timeout and time.monotonic() - timestamp > lit_api.request_timeout:
                     timed_out_uids.append((response_queue_id, uid))
                 else:
-                    payloads.append((response_queue_id, uid, x_enc))
+                    payloads.append((response_queue_id, uid, x_enc, headers))
             except Empty:
                 break
         return payloads, timed_out_uids
@@ -130,11 +142,22 @@ def collate_requests(
             request_data = request_queue.get(timeout=min(remaining_time, 0.001))
             if request_data == _SENTINEL_VALUE:
                 raise _StopLoopError()
-            response_queue_id, uid, timestamp, x_enc = request_data
+
+            response_queue_id, uid, timestamp, x_enc, headers = request_data
+
+            loop.put_response(
+                transport=transport,
+                response_queue_id=response_queue_id,
+                uid=uid,
+                response_data=(),
+                status=LitAPIStatus.START,
+                response_type=LoopResponseType.STREAMING if lit_api.stream else LoopResponseType.REGULAR,
+            )
+
             if apply_timeout and time.monotonic() - timestamp > lit_api.request_timeout:
                 timed_out_uids.append((response_queue_id, uid))
             else:
-                payloads.append((response_queue_id, uid, x_enc))
+                payloads.append((response_queue_id, uid, x_enc, headers))
 
         except Empty:
             continue
@@ -170,16 +193,16 @@ class _BaseLoop(ABC):
             device: str,
             worker_id: int,
             request_queue: Queue,
-            response_queues: List[Queue],
+            response_queues: list[Queue],
             stream: bool,
-            workers_setup_status: Dict[int, str],
+            workers_setup_status: dict[int, str],
             callback_runner: CallbackRunner,
         ):
             item = request_queue.get()
             if item is None:
                 return
 
-            response_queue_id, uid, timestamp, x_enc = item
+            response_queue_id, uid, timestamp, x_enc, headers = item
             # Expects LitAPI to implement the load_cache method
             lit_api.load_cache(x_enc)
             x = lit_api.decode_request(x_enc)
@@ -198,7 +221,7 @@ class _BaseLoop(ABC):
         lit_api: LitAPI,
         lit_spec: Optional[LitSpec],
         request_queue: Queue,
-        response_queues: List[Queue],
+        transport: MessageTransport,
     ):
         pass
 
@@ -209,7 +232,7 @@ class _BaseLoop(ABC):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         lit_spec = lit_api.spec
@@ -219,7 +242,7 @@ class _BaseLoop(ABC):
             async def _wrapper():
                 logger.info("Running LitLoop in a asyncio event loop")
                 future = self.schedule_task(lit_api, lit_spec, request_queue, transport)
-                _ = event_loop.create_task(future)
+                schedule_task = event_loop.create_task(future)
                 while True:
                     try:
                         await self.run(
@@ -234,6 +257,19 @@ class _BaseLoop(ABC):
                         await asyncio.sleep(0)
                     except Exception as e:
                         logger.exception("An error occurred in the loop: %s", e)
+
+                    if not lit_api.has_active_requests() and schedule_task.done():
+                        for uid, response_queue_id in self.response_queue_ids.items():
+                            self.put_error_response(
+                                transport,
+                                response_queue_id,
+                                uid,
+                                Exception("schedule_task task failed"),
+                                LoopResponseType.STREAMING,
+                            )
+                        self.on_schedule_task_done(schedule_task)
+
+                    await asyncio.sleep(0)
 
             event_loop.run_until_complete(_wrapper())
         else:
@@ -255,16 +291,21 @@ class _BaseLoop(ABC):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         raise NotImplementedError
+
+    def on_schedule_task_done(self, schedule_task: asyncio.Task) -> None:
+        pass
 
 
 class LitLoop(_BaseLoop):
     def __init__(self):
         self._context = {}
         self._server_pid = os.getpid()
+        self._worker_id = None
+        self._restart_workers = False
 
     def kill(self):
         try:
@@ -279,10 +320,13 @@ class LitLoop(_BaseLoop):
         self,
         lit_api: LitAPI,
         request_queue: Queue,
-    ) -> Tuple[List, List]:
+        transport: MessageTransport,
+    ) -> tuple[list, list]:
         batches, timed_out_uids = collate_requests(
-            lit_api,
-            request_queue,
+            loop=self,
+            lit_api=lit_api,
+            request_queue=request_queue,
+            transport=transport,
         )
         return batches, timed_out_uids
 
@@ -296,6 +340,13 @@ class LitLoop(_BaseLoop):
         if lit_spec and hasattr(lit_spec, "populate_context"):
             lit_spec.populate_context(self._context, request)
 
+    @property
+    def worker_id(self) -> Optional[int]:
+        if self._worker_id is None:
+            worker_id = os.environ.get("LITSERVE_WORKER_ID", None)
+            self._worker_id = int(worker_id) if worker_id is not None else worker_id
+        return self._worker_id
+
     def put_response(
         self,
         transport: MessageTransport,
@@ -305,7 +356,11 @@ class LitLoop(_BaseLoop):
         status: LitAPIStatus,
         response_type: LoopResponseType,
     ) -> None:
-        transport.send((uid, (response_data, status, response_type)), consumer_id=response_queue_id)
+        # Skip sending the start status if we dont plan to restart the workers
+        if status == LitAPIStatus.START and not self._restart_workers:
+            return
+
+        transport.send((uid, (response_data, status, response_type, self.worker_id)), consumer_id=response_queue_id)
 
     def put_error_response(
         self,
@@ -315,7 +370,7 @@ class LitLoop(_BaseLoop):
         error: Exception,
         response_type: LoopResponseType = LoopResponseType.REGULAR,
     ) -> None:
-        error = pickle.dumps(error)
+        error = dump_exception(error)
         self.put_response(transport, response_queue_id, uid, error, LitAPIStatus.ERROR, response_type)
 
 
@@ -330,10 +385,13 @@ class DefaultLoop(LitLoop):
             return
 
         original = lit_api.unbatch.__code__ is LitAPI.unbatch.__code__
-        if not lit_api.stream and any([
-            inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
-            inspect.isgeneratorfunction(lit_api.encode_response) or inspect.isasyncgenfunction(lit_api.encode_response),
-        ]):
+        if not lit_api.stream and any(
+            [
+                inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
+                inspect.isgeneratorfunction(lit_api.encode_response)
+                or inspect.isasyncgenfunction(lit_api.encode_response),
+            ]
+        ):
             raise ValueError(
                 """When `stream=False`, `lit_api.predict`, `lit_api.encode_response` must not be
                 generator or async generator functions.
@@ -366,16 +424,18 @@ class DefaultLoop(LitLoop):
         if (
             lit_api.stream
             and lit_api.max_batch_size > 1
-            and not all([
-                inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
-                inspect.isgeneratorfunction(lit_api.encode_response)
-                or inspect.isasyncgenfunction(lit_api.encode_response),
-                (
-                    original
-                    or inspect.isgeneratorfunction(lit_api.unbatch)
-                    or inspect.isasyncgenfunction(lit_api.unbatch)
-                ),
-            ])
+            and not all(
+                [
+                    inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
+                    inspect.isgeneratorfunction(lit_api.encode_response)
+                    or inspect.isasyncgenfunction(lit_api.encode_response),
+                    (
+                        original
+                        or inspect.isgeneratorfunction(lit_api.unbatch)
+                        or inspect.isasyncgenfunction(lit_api.unbatch)
+                    ),
+                ]
+            )
         ):
             raise ValueError(
                 """When `stream=True` with max_batch_size > 1, `lit_api.predict`, `lit_api.encode_response` and
@@ -407,10 +467,13 @@ class DefaultLoop(LitLoop):
              """
             )
 
-        if lit_api.stream and not all([
-            inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
-            inspect.isgeneratorfunction(lit_api.encode_response) or inspect.isasyncgenfunction(lit_api.encode_response),
-        ]):
+        if lit_api.stream and not all(
+            [
+                inspect.isgeneratorfunction(lit_api.predict) or inspect.isasyncgenfunction(lit_api.predict),
+                inspect.isgeneratorfunction(lit_api.encode_response)
+                or inspect.isasyncgenfunction(lit_api.encode_response),
+            ]
+        ):
             raise ValueError(
                 """When `stream=True` both `lit_api.predict` and
              `lit_api.encode_response` must generate values using `yield` (can be regular or async generators).

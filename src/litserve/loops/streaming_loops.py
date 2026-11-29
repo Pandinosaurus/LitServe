@@ -14,8 +14,9 @@
 import asyncio
 import logging
 import time
+from functools import partial
 from queue import Empty, Queue
-from typing import Dict, Optional
+from typing import Optional
 
 from fastapi import HTTPException
 
@@ -45,7 +46,17 @@ class StreamingLoop(DefaultLoop):
                 if request_data == _SENTINEL_VALUE:
                     logger.debug("Received sentinel value, stopping loop")
                     return
-                response_queue_id, uid, timestamp, x_enc = request_data
+                response_queue_id, uid, timestamp, x_enc, headers = request_data
+
+                self.put_response(
+                    transport=transport,
+                    response_queue_id=response_queue_id,
+                    uid=uid,
+                    response_data=(),
+                    status=LitAPIStatus.START,
+                    response_type=LoopResponseType.STREAMING,
+                )
+
                 logger.debug("uid=%s", uid)
             except (Empty, ValueError):
                 continue
@@ -69,7 +80,7 @@ class StreamingLoop(DefaultLoop):
                 continue
 
             try:
-                context = {}
+                context = {"headers": headers}
                 if hasattr(lit_spec, "populate_context"):
                     lit_spec.populate_context(context, x_enc)
                 x = _inject_context(
@@ -133,9 +144,9 @@ class StreamingLoop(DefaultLoop):
         lit_spec: Optional[LitSpec] = None,
     ):
         lit_spec = lit_api.spec
-        response_queue_id, uid, timestamp, x_enc = request
+        response_queue_id, uid, timestamp, x_enc, headers = request
         try:
-            context = {}
+            context = {"headers": headers}
             if hasattr(lit_spec, "populate_context"):
                 lit_spec.populate_context(context, x_enc)
 
@@ -210,11 +221,23 @@ class StreamingLoop(DefaultLoop):
 
             while True:
                 try:
-                    request_data = await event_loop.run_in_executor(None, request_queue.get, 1.0)
+                    request_data = await event_loop.run_in_executor(None, partial(request_queue.get, timeout=1.0))
+
                     if request_data == _SENTINEL_VALUE:
                         logger.debug("Received sentinel value, stopping loop")
                         return
-                    response_queue_id, uid, timestamp, x_enc = request_data
+
+                    response_queue_id, uid, timestamp, x_enc, headers = request_data
+
+                    self.put_response(
+                        transport=transport,
+                        response_queue_id=response_queue_id,
+                        uid=uid,
+                        response_data=(),
+                        status=LitAPIStatus.START,
+                        response_type=LoopResponseType.STREAMING,
+                    )
+
                     logger.debug("uid=%s", uid)
                 except (Empty, ValueError):
                     continue
@@ -239,7 +262,7 @@ class StreamingLoop(DefaultLoop):
 
                 task = asyncio.create_task(
                     self._process_streaming_request(
-                        (response_queue_id, uid, timestamp, x_enc),
+                        (response_queue_id, uid, timestamp, x_enc, headers),
                         lit_api,
                         transport,
                         callback_runner,
@@ -263,7 +286,7 @@ class StreamingLoop(DefaultLoop):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         if lit_api.enable_async:
@@ -284,8 +307,10 @@ class BatchedStreamingLoop(DefaultLoop):
         lit_spec = lit_api.spec
         while True:
             batches, timed_out_uids = collate_requests(
-                lit_api,
-                request_queue,
+                loop=self,
+                lit_api=lit_api,
+                request_queue=request_queue,
+                transport=transport,
             )
             for response_queue_id, uid in timed_out_uids:
                 logger.error(
@@ -304,10 +329,9 @@ class BatchedStreamingLoop(DefaultLoop):
 
             if not batches:
                 continue
-            response_queue_ids, uids, inputs = zip(*batches)
-            num_inputs = len(inputs)
+            response_queue_ids, uids, inputs, headers_list = zip(*batches)
             try:
-                contexts = [{} for _ in range(num_inputs)]
+                contexts = [{"headers": headers} for headers in headers_list]
                 if hasattr(lit_spec, "populate_context"):
                     for input, context in zip(inputs, contexts):
                         lit_spec.populate_context(context, input)
@@ -323,13 +347,13 @@ class BatchedStreamingLoop(DefaultLoop):
                 ]
                 callback_runner.trigger_event(EventTypes.AFTER_DECODE_REQUEST.value, lit_api=lit_api)
 
-                x = lit_api.batch(x)
+                x = _inject_context(contexts, lit_api.batch, x)
 
                 callback_runner.trigger_event(EventTypes.BEFORE_PREDICT.value, lit_api=lit_api)
                 y_iter = _inject_context(contexts, lit_api.predict, x)
                 callback_runner.trigger_event(EventTypes.AFTER_PREDICT.value, lit_api=lit_api)
 
-                unbatched_iter = lit_api.unbatch(y_iter)
+                unbatched_iter = _inject_context(contexts, lit_api.unbatch, y_iter)
 
                 callback_runner.trigger_event(EventTypes.BEFORE_ENCODE_RESPONSE.value, lit_api=lit_api)
                 y_enc_iter = _inject_context(contexts, lit_api.encode_response, unbatched_iter)
@@ -377,7 +401,7 @@ class BatchedStreamingLoop(DefaultLoop):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         self.run_batched_streaming_loop(

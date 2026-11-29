@@ -1,19 +1,16 @@
 import inspect
-import sys
-from typing import Dict, List, Optional
-from unittest.mock import patch
+from typing import Optional
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 from starlette.applications import Starlette
 
-if sys.version_info < (3, 10):
-    pytest.skip("Skipping test_mcp.py on Python < 3.10", allow_module_level=True)
-
 import litserve as ls
 from litserve.mcp import (
     MCP,
+    _call_handler,
     _LitMCPServerConnector,
     _param_name_to_title,
     _python_type_to_json_schema,
@@ -152,11 +149,11 @@ def test_mcp_schema_with_default_values():
 
 def test_python_type_to_json_schema_complex():
     # Test generic types
-    assert _python_type_to_json_schema(List[str]) == "array"
-    assert _python_type_to_json_schema(Dict[str, int]) == "object"
+    assert _python_type_to_json_schema(list[str]) == "array"
+    assert _python_type_to_json_schema(dict[str, int]) == "object"
 
     # Test nested optional types
-    assert _python_type_to_json_schema(Optional[List[str]]) == {"type": "array", "nullable": True}
+    assert _python_type_to_json_schema(Optional[list[str]]) == {"type": "array", "nullable": True}
 
 
 class ModelWithConstraints(BaseModel):
@@ -275,3 +272,17 @@ def test_mcp_litserve_connector():
     connector.connect_mcp_server([tool], app)
     mcp_mount = list(filter(lambda route: route.name == "mcp", app.routes))[0]
     assert isinstance(mcp_mount.app, Starlette)
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_handler_without_http_request():
+    # MCP calls the endpoint directly, without an HTTP request, so headers are empty
+    server = ls.LitServer(MCPLitAPI(mcp=MCP(description="A simple API")))
+    endpoint = next(route.endpoint for route in server.app.routes if route.path == "/predict")
+    with patch("litserve.server.RegularRequestHandler.handle_request", new_callable=AsyncMock) as handle_request:
+        handle_request.return_value = {"output": 1}
+        await _call_handler(endpoint, request={"name": "John", "age": 30})
+    request, request_type = handle_request.call_args.args
+    assert request == MCPTestModel(name="John", age=30)
+    assert request_type is MCPTestModel
+    assert handle_request.call_args.kwargs == {"headers": {}}

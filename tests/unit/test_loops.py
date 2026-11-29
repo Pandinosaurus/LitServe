@@ -17,11 +17,13 @@ import inspect
 import io
 import json
 import re
+import sys
 import threading
 import time
+from collections.abc import AsyncGenerator
 from queue import Empty, Queue
-from typing import AsyncGenerator, Dict, List, Optional
-from unittest.mock import MagicMock, patch
+from typing import Optional
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -42,6 +44,7 @@ from litserve.loops.base import (
 )
 from litserve.loops.continuous_batching_loop import (
     ContinuousBatchingLoop,
+    DefaultContinuousBatchingLoop,
     notify_timed_out_requests,
 )
 from litserve.loops.simple_loops import BatchedLoop, SingleLoop
@@ -69,8 +72,8 @@ def mock_transport():
 @pytest.fixture
 def loop_args():
     requests_queue = Queue()
-    requests_queue.put((0, "uuid-123", time.monotonic(), 1))  # response_queue_id, uid, timestamp, x_enc
-    requests_queue.put((1, "uuid-234", time.monotonic(), 2))
+    requests_queue.put((0, "uuid-123", time.monotonic(), 1, {}))  # response_queue_id, uid, timestamp, x_enc, headers
+    requests_queue.put((1, "uuid-234", time.monotonic(), 2, {}))
 
     lit_api_mock = MagicMock()
     lit_api_mock.request_timeout = 1
@@ -111,8 +114,8 @@ class AsyncTestLitAPI(LitAPI):
 @pytest.fixture
 def async_loop_args():
     requests_queue = TestQueue()
-    requests_queue.put((0, "uuid-123", time.monotonic(), {"input": 1}))
-    requests_queue.put((1, "uuid-234", time.monotonic(), {"input": 2}))
+    requests_queue.put((0, "uuid-123", time.monotonic(), {"input": 1}, {}))
+    requests_queue.put((1, "uuid-234", time.monotonic(), {"input": 2}, {}))
     requests_queue.put(_SENTINEL_VALUE)
 
     lit_api = AsyncTestLitAPI()
@@ -154,7 +157,7 @@ async def test_single_loop_process_single_async_request(async_loop_args, mock_tr
     expected_output = request[3]["input"] ** 2
     assert response == (
         request[1],
-        ({"output": expected_output}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR),
+        ({"output": expected_output}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR, ANY),
     )
 
 
@@ -163,6 +166,7 @@ def test_run_single_loop_with_async(async_loop_args, monkeypatch):
     lit_api_mock, requests_queue = async_loop_args
 
     loop = SingleLoop()
+    loop._restart_workers = True
 
     # Patch kill to do nothing in test
     monkeypatch.setattr(loop, "kill", lambda: None)
@@ -171,10 +175,14 @@ def test_run_single_loop_with_async(async_loop_args, monkeypatch):
     with contextlib.suppress(KeyboardInterrupt):
         loop._run_single_loop_with_async(lit_api_mock, requests_queue, mock_transport, NOOP_CB_RUNNER)
 
-    response = asyncio.get_event_loop().run_until_complete(mock_transport.areceive(consumer_id=0))
-    assert response == ("uuid-123", ({"output": 1}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR))
-    response = asyncio.get_event_loop().run_until_complete(mock_transport.areceive(consumer_id=1))
-    assert response == ("uuid-234", ({"output": 4}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR))
+    response = asyncio.run(mock_transport.areceive(consumer_id=0))
+    assert response == ("uuid-123", ((), "START", ls.utils.LoopResponseType.REGULAR, ANY))
+    response = asyncio.run(mock_transport.areceive(consumer_id=0))
+    assert response == ("uuid-123", ({"output": 1}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR, ANY))
+    response = asyncio.run(mock_transport.areceive(consumer_id=1))
+    assert response == ("uuid-234", ((), "START", ls.utils.LoopResponseType.REGULAR, ANY))
+    response = asyncio.run(mock_transport.areceive(consumer_id=1))
+    assert response == ("uuid-234", ({"output": 4}, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.REGULAR, ANY))
 
 
 class FakeStreamSender(DummyMessageTransport):
@@ -185,7 +193,10 @@ class FakeStreamSender(DummyMessageTransport):
 
     def send(self, item, consumer_id, block=False, timeout=None):
         uid, args = item
-        response, status, response_type = args
+        response, status, response_type, worker_id = args
+        if status == LitAPIStatus.START:
+            return
+
         if self.count >= self.num_streamed_outputs:
             raise StopIteration("exit loop")
         assert response == f"{self.count}", "This streaming loop generates number from 0 to 9 which is sent via Queue"
@@ -213,7 +224,7 @@ def test_streaming_loop():
     fake_stream_api.format_encoded_response = MagicMock(side_effect=lambda x: x)
 
     requests_queue = Queue()
-    requests_queue.put((0, "UUID-1234", time.monotonic(), {"prompt": "Hello"}))
+    requests_queue.put((0, "UUID-1234", time.monotonic(), {"prompt": "Hello"}, {}))
     transport = FakeStreamSender(num_streamed_outputs)
 
     lit_loop = StreamingLoop()
@@ -247,7 +258,7 @@ class AsyncTestStreamLitAPI(LitAPI):
 
 @pytest.mark.asyncio
 async def test_streaming_loop_process_streaming_request(mock_transport):
-    request = (0, "UUID-1234", time.monotonic(), {"input": 5})
+    request = (0, "UUID-1234", time.monotonic(), {"input": 5}, {})
 
     lit_api = AsyncTestStreamLitAPI()
     loop = StreamingLoop()
@@ -262,17 +273,18 @@ async def test_streaming_loop_process_streaming_request(mock_transport):
         response = await mock_transport.areceive(consumer_id=request[0])
         assert response == (
             request[1],
-            (i, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.STREAMING),
+            (i, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.STREAMING, ANY),
         )
 
 
 def test_run_streaming_loop_with_async(mock_transport, monkeypatch):
     requests_queue = TestQueue()
-    requests_queue.put((0, "uuid-123", time.monotonic(), {"input": 5}))
+    requests_queue.put((0, "uuid-123", time.monotonic(), {"input": 5}, {}))
     requests_queue.put(_SENTINEL_VALUE)  # Sentinel to stop the loop
 
     lit_api = AsyncTestStreamLitAPI()
     loop = StreamingLoop()
+    loop._restart_workers = True
 
     # Patch kill to do nothing in test
     monkeypatch.setattr(loop, "kill", lambda: None)
@@ -281,12 +293,48 @@ def test_run_streaming_loop_with_async(mock_transport, monkeypatch):
     with contextlib.suppress(KeyboardInterrupt):
         loop.run_streaming_loop_async(lit_api, requests_queue, mock_transport, NOOP_CB_RUNNER)
 
-    for i in range(5):
-        response = asyncio.get_event_loop().run_until_complete(mock_transport.areceive(consumer_id=0))
-        assert response == (
-            "uuid-123",
-            (i, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.STREAMING),
-        )
+    for i in range(6):
+        response = asyncio.run(mock_transport.areceive(consumer_id=0))
+        if i == 0:
+            assert response == (
+                "uuid-123",
+                (((), "START", ls.utils.LoopResponseType.STREAMING, ANY)),
+            )
+        else:
+            assert response == (
+                "uuid-123",
+                (i - 1, ls.utils.LitAPIStatus.OK, ls.utils.LoopResponseType.STREAMING, ANY),
+            )
+
+
+class RecordingQueue(Queue):
+    """Queue with the real ``Queue.get`` signature that records its calls."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.get_calls = []
+
+    def get(self, block=True, timeout=None):
+        self.get_calls.append((block, timeout))
+        return super().get(block=block, timeout=timeout)
+
+
+@pytest.mark.parametrize(
+    ("loop", "runner", "lit_api"),
+    [
+        pytest.param(SingleLoop(), "_run_single_loop_with_async", AsyncTestLitAPI(), id="single"),
+        pytest.param(StreamingLoop(), "run_streaming_loop_async", AsyncTestStreamLitAPI(), id="streaming"),
+    ],
+)
+def test_async_loops_poll_queue_with_timeout(loop, runner, lit_api, mock_transport, monkeypatch):
+    requests_queue = RecordingQueue()
+    requests_queue.put(_SENTINEL_VALUE)
+
+    monkeypatch.setattr(loop, "kill", lambda: None)
+    with contextlib.suppress(KeyboardInterrupt):
+        getattr(loop, runner)(lit_api, requests_queue, mock_transport, NOOP_CB_RUNNER)
+
+    assert requests_queue.get_calls == [(True, 1.0)]
 
 
 class FakeBatchStreamTransport(DummyMessageTransport):
@@ -297,7 +345,10 @@ class FakeBatchStreamTransport(DummyMessageTransport):
 
     def send(self, item, consumer_id=0, block=False, timeout=None):
         uid, args = item
-        response, status, response_type = args
+        response, status, response_type, worker_id = args
+        if status == LitAPIStatus.START:
+            return
+
         if status == LitAPIStatus.FINISH_STREAMING:
             raise StopIteration("interrupt iteration")
         if status == LitAPIStatus.ERROR:
@@ -339,8 +390,8 @@ def test_batched_streaming_loop(mock_transport):
     fake_stream_api.batch_timeout = 2
 
     requests_queue = Queue()
-    requests_queue.put((0, "UUID-001", time.monotonic(), {"prompt": "Hello"}))
-    requests_queue.put((0, "UUID-002", time.monotonic(), {"prompt": "World"}))
+    requests_queue.put((0, "UUID-001", time.monotonic(), {"prompt": "Hello"}, {}))
+    requests_queue.put((0, "UUID-002", time.monotonic(), {"prompt": "World"}, {}))
 
     lit_loop = BatchedStreamingLoop()
     transport = FakeBatchStreamTransport(num_streamed_outputs)
@@ -374,6 +425,7 @@ def test_inference_worker(mock_single_loop, mock_batched_loop):
         MagicMock(),
         workers_setup_status={},
         callback_runner=NOOP_CB_RUNNER,
+        restart_workers=True,
     )
     mock_batched_loop.assert_called_once()
 
@@ -393,6 +445,7 @@ def test_inference_worker(mock_single_loop, mock_batched_loop):
         MagicMock(),
         workers_setup_status={},
         callback_runner=NOOP_CB_RUNNER,
+        restart_workers=True,
     )
     mock_single_loop.assert_called_once()
 
@@ -404,11 +457,12 @@ async def test_run_single_loop(mock_transport):
     lit_api.request_timeout = 1
 
     request_queue = Queue()
-    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}))
+    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}, {}))
     transport = mock_transport
 
     # Run the loop in a separate thread to allow it to be stopped
     lit_loop = SingleLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_single_loop, args=(lit_api, request_queue, transport, NOOP_CB_RUNNER)
     )
@@ -422,7 +476,8 @@ async def test_run_single_loop(mock_transport):
     loop_thread.join()
 
     response = await transport.areceive(consumer_id=0)
-    assert response == ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR))
+    response = await transport.areceive(consumer_id=0)
+    assert response == ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR, ANY))
 
 
 @pytest.mark.asyncio
@@ -436,17 +491,19 @@ async def test_run_single_loop_timeout():
 
     request_queue = Queue()
     transport = MockMPQueueTransport()
-    old_request = (0, "UUID-001", time.monotonic(), {"input": 4.0})
+    old_request = (0, "UUID-001", time.monotonic(), {"input": 4.0}, {})
     time.sleep(0.1)  # Age the request
     request_queue.put(old_request)
 
     lit_loop = SingleLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_single_loop, args=(lit_api, request_queue, transport, NOOP_CB_RUNNER)
     )
     loop_thread.start()
 
-    _, (response, status, _) = await transport.areceive(consumer_id=0)
+    _, (response, status, _, _) = await transport.areceive(consumer_id=0)
+    _, (response, status, _, _) = await transport.areceive(consumer_id=0)
     assert isinstance(response, HTTPException)
     assert response.status_code == 504
     assert "Request UUID-001 was waiting in the queue for too long" in stream.getvalue()
@@ -467,11 +524,15 @@ async def test_run_batched_loop():
     request_queue = Queue()
     transport = MockMPQueueTransport(1)
 
-    requests = [(0, "UUID-001", time.monotonic(), {"input": 4.0}), (0, "UUID-002", time.monotonic(), {"input": 5.0})]
+    requests = [
+        (0, "UUID-001", time.monotonic(), {"input": 4.0}, {}),
+        (0, "UUID-002", time.monotonic(), {"input": 5.0}, {}),
+    ]
     for req in requests:
         request_queue.put(req)
 
     lit_loop = BatchedLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_batched_loop,
         args=(lit_api, request_queue, transport, NOOP_CB_RUNNER),
@@ -479,9 +540,12 @@ async def test_run_batched_loop():
     loop_thread.start()
 
     expected_responses = [
-        ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR)),
-        ("UUID-002", ({"output": 25.0}, LitAPIStatus.OK, LoopResponseType.REGULAR)),
+        ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR, ANY)),
+        ("UUID-002", ({"output": 25.0}, LitAPIStatus.OK, LoopResponseType.REGULAR, ANY)),
     ]
+
+    await transport.areceive(0, timeout=10)
+    await transport.areceive(0, timeout=10)
 
     for expected in expected_responses:
         actual = await transport.areceive(0, timeout=10)
@@ -508,26 +572,30 @@ async def test_run_batched_loop_timeout(mock_transport):
 
     # First request will time out, second will succeed
     requests = [
-        (0, "UUID-001", time.monotonic() - 0.2, {"input": 4.0}),  # Old request
-        (0, "UUID-002", time.monotonic(), {"input": 5.0}),  # Fresh request
+        (0, "UUID-001", time.monotonic() - 0.2, {"input": 4.0}, {}),  # Old request
+        (0, "UUID-002", time.monotonic(), {"input": 5.0}, {}),  # Fresh request
     ]
     for req in requests:
         request_queue.put(req)
 
     lit_loop = BatchedLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_batched_loop,
         args=(lit_api, request_queue, transport, NOOP_CB_RUNNER),
     )
     loop_thread.start()
 
+    await transport.areceive(0, timeout=10)
+    await transport.areceive(0, timeout=10)
+
     # First response should be timeout error
-    _, (response1, _, _) = await transport.areceive(0, timeout=10)
+    _, (response1, _, _, _) = await transport.areceive(0, timeout=10)
     assert isinstance(response1, HTTPException)
     assert "Request UUID-001 was waiting in the queue for too long" in stream.getvalue()
 
     # Second response should succeed
-    _, (response2, _, _) = await transport.areceive(consumer_id=0, timeout=10)
+    _, (response2, _, _, _) = await transport.areceive(consumer_id=0, timeout=10)
     assert response2 == {"output": 25.0}
 
     request_queue.put(_SENTINEL_VALUE)
@@ -541,10 +609,11 @@ async def test_run_streaming_loop(mock_transport):
     lit_api.request_timeout = 1
 
     request_queue = Queue()
-    request_queue.put((0, "UUID-001", time.monotonic(), {"input": "Hello"}))
+    request_queue.put((0, "UUID-001", time.monotonic(), {"input": "Hello"}, {}))
 
     # Run the loop in a separate thread to allow it to be stopped
     lit_loop = StreamingLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_streaming_loop, args=(lit_api, request_queue, mock_transport, NOOP_CB_RUNNER)
     )
@@ -556,6 +625,8 @@ async def test_run_streaming_loop(mock_transport):
     # Stop the loop by putting a sentinel value in the queue
     request_queue.put(_SENTINEL_VALUE)
     loop_thread.join()
+
+    await mock_transport.areceive(0, timeout=10)
 
     for i in range(3):
         response = await mock_transport.areceive(0, timeout=10)
@@ -572,10 +643,11 @@ async def test_run_streaming_loop_timeout(mock_transport):
     lit_api.request_timeout = 0.1
 
     request_queue = Queue()
-    request_queue.put((0, "UUID-001", time.monotonic() - 5, {"input": "Hello"}))
+    request_queue.put((0, "UUID-001", time.monotonic() - 5, {"input": "Hello"}, {}))
 
     # Run the loop in a separate thread to allow it to be stopped
     lit_loop = StreamingLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_streaming_loop, args=(lit_api, request_queue, mock_transport, NOOP_CB_RUNNER)
     )
@@ -589,6 +661,7 @@ async def test_run_streaming_loop_timeout(mock_transport):
     loop_thread.join()
 
     assert "Request UUID-001 was waiting in the queue for too long" in stream.getvalue()
+    response = await mock_transport.areceive(0, timeout=10)
     response = await mock_transport.areceive(0, timeout=10)
     assert isinstance(response[1][0], HTTPException), "request was timed out"
 
@@ -604,15 +677,16 @@ def off_test_run_batched_streaming_loop(openai_request_data):
     lit_api.pre_setup(spec=spec, timeout=30)
 
     request_queue = Queue()
-    # response_queue_id, uid, timestamp, x_enc
-    r1 = (0, "UUID-001", time.monotonic(), openai_request_data)
-    r2 = (0, "UUID-002", time.monotonic(), openai_request_data)
+    # response_queue_id, uid, timestamp, x_enc, headers
+    r1 = (0, "UUID-001", time.monotonic(), openai_request_data, {})
+    r2 = (0, "UUID-002", time.monotonic(), openai_request_data, {})
     request_queue.put(r1)
     request_queue.put(r2)
     response_queues = [Queue()]
 
     # Run the loop in a separate thread to allow it to be stopped
     lit_loop = BatchedStreamingLoop()
+    lit_loop._restart_workers = True
     loop_thread = threading.Thread(
         target=lit_loop.run_batched_streaming_loop,
         args=(lit_api, spec, request_queue, response_queues, NOOP_CB_RUNNER),
@@ -638,7 +712,7 @@ class TestLoop(LitLoop):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         try:
@@ -661,19 +735,21 @@ class TestLoop(LitLoop):
         worker_id: int,
         request_queue: Queue,
         transport: MessageTransport,
-        workers_setup_status: Dict[int, str],
+        workers_setup_status: dict[int, str],
         callback_runner: CallbackRunner,
     ):
         item = request_queue.get()
         if item is None:
             return
 
-        response_queue_id, uid, timestamp, x_enc = item
+        response_queue_id, uid, timestamp, x_enc, headers = item
         cache = lit_api.load_cache(x_enc)
         x = lit_api.decode_request(x_enc) * cache
         response = lit_api.predict(x)
         response_enc = lit_api.encode_response(response)
-        transport.send((uid, (response_enc, LitAPIStatus.OK, LoopResponseType.REGULAR)), consumer_id=response_queue_id)
+        transport.send(
+            (uid, (response_enc, LitAPIStatus.OK, LoopResponseType.REGULAR, ANY)), consumer_id=response_queue_id
+        )
         raise StopIteration("exit loop")
 
 
@@ -684,7 +760,7 @@ async def test_custom_loop(mock_transport):
     lit_api.load_cache = MagicMock(return_value=1.0)
     lit_api.encode_response = MagicMock(return_value={"output": 16.0})
     request_queue = Queue()
-    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}))
+    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}, {}))
 
     loop(lit_api, "cpu", 0, request_queue, mock_transport, {}, NOOP_CB_RUNNER)
     response = await mock_transport.areceive(0)
@@ -703,19 +779,22 @@ class TestLitAPI(ls.test_examples.SimpleLitAPI):
 @pytest.mark.parametrize("fast_queue", [True, False])
 async def test_loop_with_server_async(fast_queue):
     loop = TestLoop()
+    loop._restart_workers = True
     lit_api = TestLitAPI()
     server = ls.LitServer(lit_api, loop=loop, fast_queue=fast_queue)
 
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             response = await ac.post("/predict", json={"input": 4.0}, timeout=5)
             assert response.json() == {"output": 1600.0}
 
 
 def test_loop_with_server_sync():
     loop = TestLoop()
+    loop._restart_workers = True
     lit_api = TestLitAPI()
     server = ls.LitServer(lit_api, loop=loop, fast_queue=True)
     with wrap_litserve_start(server) as server, TestClient(server.app) as client:
@@ -728,24 +807,28 @@ def test_get_default_loop():
     lit_api.stream = False
     lit_api.max_batch_size = 1
     loop = ls.loops.get_default_loop(lit_api.stream, lit_api.max_batch_size)
+    loop._restart_workers = True
     assert isinstance(loop, ls.loops.SingleLoop), "SingleLoop must be returned when stream=False"
 
     lit_api = MagicMock()
     lit_api.stream = False
     lit_api.max_batch_size = 4
     loop = ls.loops.get_default_loop(lit_api.stream, lit_api.max_batch_size)
+    loop._restart_workers = True
     assert isinstance(loop, ls.loops.BatchedLoop), "BatchedLoop must be returned when stream=False and max_batch_size>1"
 
     lit_api = MagicMock()
     lit_api.stream = True
     lit_api.max_batch_size = 1
     loop = ls.loops.get_default_loop(lit_api.stream, lit_api.max_batch_size)
+    loop._restart_workers = True
     assert isinstance(loop, ls.loops.StreamingLoop), "StreamingLoop must be returned when stream=True"
 
     lit_api = MagicMock()
     lit_api.stream = True
     lit_api.max_batch_size = 4
     loop = ls.loops.get_default_loop(lit_api.stream, lit_api.max_batch_size)
+    loop._restart_workers = True
     assert isinstance(loop, ls.loops.BatchedStreamingLoop), (
         "BatchedStreamingLoop must be returned when stream=True and max_batch_size>1"
     )
@@ -764,7 +847,9 @@ def test_get_default_loop_enable_async():
 @pytest.fixture
 def lit_loop_setup():
     lit_loop = LitLoop()
-    lit_api = MagicMock(request_timeout=0.1)
+    lit_loop._restart_workers = True
+    # Windows has ~15ms timer granularity and slower queue ops, so use a larger timeout to avoid flakiness
+    lit_api = MagicMock(request_timeout=0.5 if sys.platform == "win32" else 0.1)
     request_queue = Queue()
     return lit_loop, lit_api, request_queue
 
@@ -772,20 +857,20 @@ def lit_loop_setup():
 def test_lit_loop_get_batch_requests(lit_loop_setup):
     lit_loop, lit_api, request_queue = lit_loop_setup
     lit_api.max_batch_size = 2
-    lit_api.batch_timeout = 0.001
-    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}))
-    request_queue.put((0, "UUID-002", time.monotonic(), {"input": 5.0}))
-    batches, timed_out_uids = lit_loop.get_batch_requests(lit_api, request_queue)
+    lit_api.batch_timeout = 0.2
+    request_queue.put((0, "UUID-001", time.monotonic(), {"input": 4.0}, {}))
+    request_queue.put((0, "UUID-002", time.monotonic(), {"input": 5.0}, {}))
+    batches, timed_out_uids = lit_loop.get_batch_requests(lit_api, request_queue, MagicMock())
     assert len(batches) == 2
-    assert batches == [(0, "UUID-001", {"input": 4.0}), (0, "UUID-002", {"input": 5.0})]
+    assert batches == [(0, "UUID-001", {"input": 4.0}, {}), (0, "UUID-002", {"input": 5.0}, {})]
     assert timed_out_uids == []
 
 
 def test_lit_loop_get_request(lit_loop_setup):
     lit_loop, _, request_queue = lit_loop_setup
     t = time.monotonic()
-    request_queue.put((0, "UUID-001", t, {"input": 4.0}))
-    response_queue_id, uid, timestamp, x_enc = lit_loop.get_request(request_queue, timeout=1)
+    request_queue.put((0, "UUID-001", t, {"input": 4.0}, {}))
+    response_queue_id, uid, timestamp, x_enc, headers = lit_loop.get_request(request_queue, timeout=1)
     assert uid == "UUID-001"
     assert response_queue_id == 0
     assert timestamp == t
@@ -798,7 +883,7 @@ async def test_lit_loop_put_response(lit_loop_setup, mock_transport):
     lit_loop, _, request_queue = lit_loop_setup
     lit_loop.put_response(mock_transport, 0, "UUID-001", {"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR)
     response = await mock_transport.areceive(0)
-    assert response == ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR))
+    assert response == ("UUID-001", ({"output": 16.0}, LitAPIStatus.OK, LoopResponseType.REGULAR, ANY))
 
 
 def test_notify_timed_out_requests():
@@ -842,7 +927,7 @@ class ContinuousBatchingAPI(ls.LitAPI):
     def has_active_requests(self) -> bool:
         return bool(self.model)
 
-    def step(self, prev_outputs: Optional[List[Output]]) -> List[Output]:
+    def step(self, prev_outputs: Optional[list[Output]]) -> list[Output]:
         outputs = []
         for k in self.model:
             v = self.model[k]
@@ -901,6 +986,22 @@ def test_continuous_batching_pre_setup(continuous_batching_setup):
 
 
 @pytest.mark.asyncio
+async def test_default_continuous_batching_prefill(mock_transport):
+    lit_api = ContinuousBatchingAPI()  # max_batch_size=1, so the second request stays pending
+    request_queue = Queue()
+    request_queue.put((0, "UUID-001", time.monotonic(), "Hello", {}))
+    request_queue.put((0, "UUID-002", time.monotonic(), "World", {}))
+
+    lit_loop = DefaultContinuousBatchingLoop()
+    pending_requests = await lit_loop.prefill([], lit_api, None, request_queue, mock_transport)
+
+    assert lit_loop.active_sequences == {
+        "UUID-001": {"input": "Hello", "current_length": 0, "generated_sequence": []},
+    }
+    assert pending_requests == [(0, "UUID-002", "World")]
+
+
+@pytest.mark.asyncio
 async def test_continuous_batching_run(continuous_batching_setup):
     lit_api, lit_loop, request_queue, mock_transport = continuous_batching_setup
     response_queue_id, uid, _, input = (0, "UUID-001", time.monotonic(), {"input": "Hello"})
@@ -911,7 +1012,7 @@ async def test_continuous_batching_run(continuous_batching_setup):
     results = []
     for i in range(5):
         response = await mock_transport.areceive(0)
-        uid, (response_data, status, response_type) = response
+        uid, (response_data, status, response_type, _) = response
         o = json.loads(response_data)["output"]
         assert o == i
         assert status == LitAPIStatus.OK
@@ -919,11 +1020,20 @@ async def test_continuous_batching_run(continuous_batching_setup):
         results.append(o)
     assert results == list(range(5)), "API must return a sequence of numbers from 0 to 4"
     response = await mock_transport.areceive(0)
-    uid, (response_data, status, response_type) = response
+    uid, (response_data, status, response_type, _) = response
     o = json.loads(response_data)["output"]
     assert o == ""
     assert status == LitAPIStatus.FINISH_STREAMING
     assert response_type == LoopResponseType.STREAMING
+
+
+@pytest.mark.asyncio
+async def test_continuous_batching_prefill(continuous_batching_setup):
+    lit_api, lit_loop, request_queue, mock_transport = continuous_batching_setup
+    request_queue.put((0, "UUID-001", time.monotonic(), {"input": "Hello"}, {"x-request-id": "req-1"}))
+    pending_requests = await lit_loop.prefill([], lit_api, None, request_queue, mock_transport)
+    assert pending_requests == []
+    assert lit_loop.response_queue_ids == {"UUID-001": 0}
 
 
 @pytest.mark.asyncio
@@ -965,3 +1075,14 @@ async def test_sync_fn_to_async_fn():
     assert await _sync_fn_to_async_fn(sync_func) == "sync-to-async"
     async_gen = await _sync_fn_to_async_fn(sync_gen)
     assert isinstance(async_gen, AsyncGenerator)
+
+
+def test_put_error_response_with_unpicklable_exception(mock_transport):
+    exc = ValueError("boom")
+    exc.lock = threading.Lock()
+    SingleLoop().put_error_response(mock_transport, 0, "uuid-123", exc)
+
+    uid, (response_data, status, _, _) = asyncio.run(mock_transport.areceive(consumer_id=0))
+    assert uid == "uuid-123"
+    assert status == ls.utils.LitAPIStatus.ERROR
+    assert response_data == ls.utils.dump_exception(exc)  # the RuntimeError fallback

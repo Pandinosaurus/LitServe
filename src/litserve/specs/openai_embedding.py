@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import base64
 import inspect
 import logging
+import struct
 import sys
 import time
 import uuid
 import warnings
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 from fastapi import HTTPException, Request, Response, status
 from fastapi import status as status_code
 from pydantic import BaseModel
 
+from litserve.callbacks.base import EventTypes
 from litserve.constants import _DEFAULT_LIT_API_PATH
 from litserve.specs.base import LitSpec
-from litserve.utils import LitAPIStatus
+from litserve.utils import LitAPIStatus, ResponseBufferItem
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +41,7 @@ if TYPE_CHECKING:
 
 
 class EmbeddingRequest(BaseModel):
-    input: Union[str, List[str], List[int], List[List[int]]]
+    input: Union[str, list[str], list[int], list[list[int]]]
     model: str
     dimensions: Optional[int] = None
     encoding_format: Literal["float", "base64"] = "float"
@@ -58,7 +61,7 @@ class EmbeddingRequest(BaseModel):
 
 class Embedding(BaseModel):
     index: int
-    embedding: List[float]
+    embedding: Union[list[float], str]
     object: Literal["embedding"] = "embedding"
 
 
@@ -68,7 +71,7 @@ class UsageInfo(BaseModel):
 
 
 class EmbeddingResponse(BaseModel):
-    data: List[Embedding]
+    data: list[Embedding]
     model: str
     object: Literal["list"] = "list"
     usage: UsageInfo
@@ -87,7 +90,7 @@ class TestAPI(ls.LitAPI):
     def setup(self, device):
         self.model = None
 
-    def predict(self, inputs) -> List[List[float]]:
+    def predict(self, inputs) -> list[list[float]]:
         # inputs is a string
         return np.random.rand(1, 768).tolist()
 
@@ -111,8 +114,8 @@ class TestAPI(ls.LitAPI):
     def setup(self, device):
         self.model = None
 
-    def predict(self, inputs) -> List[List[float]]:
-        # inputs is a list of texts (List[str])
+    def predict(self, inputs) -> list[list[float]]:
+        # inputs is a list of texts (list[str])
         return np.random.rand(len(inputs), 768)
 
 if __name__ == "__main__":
@@ -167,13 +170,13 @@ class OpenAIEmbeddingSpec(LitSpec):
 
     def setup(self, server: "LitServer"):
         super().setup(server)
-        print("OpenAI Embedding Spec is ready.")
+        logger.info("OpenAI Embedding Spec is ready.")
 
-    def decode_request(self, request: EmbeddingRequest, context_kwargs: Optional[dict] = None) -> List[str]:
+    def decode_request(self, request: EmbeddingRequest, context_kwargs: Optional[dict] = None) -> list[str]:
         return request.input
 
     def encode_response(
-        self, output: List[List[float]], context_kwargs: Optional[dict] = None
+        self, output: list[list[float]], context_kwargs: Optional[dict] = None
     ) -> Union[dict, EmbeddingResponse]:
         usage = {
             "prompt_tokens": context_kwargs.get("prompt_tokens", 0) if context_kwargs else 0,
@@ -181,7 +184,7 @@ class OpenAIEmbeddingSpec(LitSpec):
         }
         return {"embeddings": output} | usage
 
-    def _validate_response(self, response: Union[dict, List[Embedding], Any]) -> None:
+    def _validate_response(self, response: Union[dict, list[Embedding], Any]) -> None:
         if isinstance(response, list) and all(isinstance(item, Embedding) for item in response):
             return
         if not isinstance(response, (dict, EmbeddingResponse)):
@@ -203,8 +206,8 @@ class OpenAIEmbeddingSpec(LitSpec):
             )
 
     def _handle_embedding_response(
-        self, embeddings: Union[List, "np.ndarray", "torch.Tensor", "List[List[float]]"], num_items: int = 1
-    ) -> List[Embedding]:
+        self, embeddings: Union[list, "np.ndarray", "torch.Tensor", "list[list[float]]"], num_items: int = 1
+    ) -> list[Embedding]:
         ndim = None
         if "torch" in sys.modules:
             import torch
@@ -244,8 +247,9 @@ class OpenAIEmbeddingSpec(LitSpec):
 
         return result
 
-    async def embeddings_endpoint(self, request: EmbeddingRequest) -> EmbeddingResponse:
+    async def embeddings_endpoint(self, request: EmbeddingRequest, raw_request: Request) -> EmbeddingResponse:
         response_queue_id = self.response_queue_id
+        headers = dict(raw_request.headers)
         num_items = request.get_num_items()
         if num_items > 1 and self._max_batch_size > 1:
             raise HTTPException(
@@ -259,16 +263,25 @@ class OpenAIEmbeddingSpec(LitSpec):
         logger.debug("Received embedding request: %s", request)
         uid = uuid.uuid4()
         event = asyncio.Event()
-        self.response_buffer[uid] = event
+        self.response_buffer[uid] = ResponseBufferItem(event=event)
 
-        self.request_queue.put_nowait((response_queue_id, uid, time.monotonic(), request.model_copy()))
+        # Trigger callback
+        self._server._callback_runner.trigger_event(
+            EventTypes.ON_REQUEST.value,
+            active_requests=self._server.active_requests,
+            litserver=self._server,
+        )
+
+        self.request_queue.put_nowait((response_queue_id, uid, time.monotonic(), request.model_copy(), headers))
         await event.wait()
 
-        response, status = self.response_buffer.pop(uid)
+        response_buffer_item = self.response_buffer.pop(uid)
+        response, status = response_buffer_item.response
 
         if status == LitAPIStatus.ERROR and isinstance(response, HTTPException):
             logger.error("Error in embedding request: %s", response)
             raise response
+
         if status == LitAPIStatus.ERROR:
             logger.error("Error in embedding request: %s", response)
             raise HTTPException(status_code=status_code.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -276,7 +289,12 @@ class OpenAIEmbeddingSpec(LitSpec):
         logger.debug(response)
 
         self._validate_response(response)
-        data: List[Embedding] = self._handle_embedding_response(response["embeddings"], num_items)
+        data: list[Embedding] = self._handle_embedding_response(response["embeddings"], num_items)
+        if request.encoding_format == "base64":
+            for item in data:
+                # OpenAI clients decode base64 embeddings as little-endian float32 vectors.
+                packed = struct.pack(f"<{len(item.embedding)}f", *item.embedding)
+                item.embedding = base64.b64encode(packed).decode("ascii")
 
         usage = UsageInfo(**response)
 

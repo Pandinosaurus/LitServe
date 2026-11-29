@@ -16,19 +16,23 @@ import base64
 import dataclasses
 import importlib.util
 import logging
+import math
 import os
 import pdb
 import pickle
+import re
 import sys
 import tempfile
 import time
 import uuid
 import warnings
 from abc import ABCMeta
+from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, TextIO, Union
+from typing import TYPE_CHECKING, Any, Optional, TextIO, Union
 
 from fastapi import HTTPException
 
@@ -47,6 +51,7 @@ _INIT_THRESHOLD = 1
 
 
 class LitAPIStatus:
+    START = "START"
     OK = "OK"
     ERROR = "ERROR"
     FINISH_STREAMING = "FINISH_STREAMING"
@@ -68,23 +73,33 @@ class PickleableHTTPException(HTTPException):
         return (HTTPException, (self.status_code, self.detail))
 
 
-def dump_exception(exception):
+def dump_exception(exception: Exception) -> bytes:
+    name = type(exception).__name__
     if isinstance(exception, HTTPException):
         exception = PickleableHTTPException.from_exception(exception)
-    return pickle.dumps(exception)
+    try:
+        data = pickle.dumps(exception)
+        pickle.loads(data)  # the response consumer must be able to load it too
+        return data
+    except Exception as e:  # deliberately broad: user __reduce__/__getstate__/__init__ can raise anything
+        logger.warning("Could not pickle %s (%s), sending it as a RuntimeError.", name, e)
+        return pickle.dumps(RuntimeError(f"{name}: {exception}"))
 
 
 async def azip(*async_iterables):
     iterators = [ait.__aiter__() for ait in async_iterables]
     while True:
         results = await asyncio.gather(*(ait.__anext__() for ait in iterators), return_exceptions=True)
-        if any(isinstance(result, StopAsyncIteration) for result in results):
-            break
+        for result in results:
+            if isinstance(result, StopAsyncIteration):
+                return
+            if isinstance(result, Exception):
+                raise result
         yield tuple(results)
 
 
 @contextmanager
-def wrap_litserve_start(server: "LitServer"):
+def wrap_litserve_start(server: "LitServer", worker_monitor: bool = False):
     """Pytest utility to start the server in a context manager."""
     server.app.response_queue_id = 0
     for lit_api in server.litapi_connector:
@@ -92,10 +107,16 @@ def wrap_litserve_start(server: "LitServer"):
             lit_api.spec.response_queue_id = 0
 
     server.manager = server._init_manager(1)
+
     server.inference_workers = []
     for lit_api in server.litapi_connector:
         server.inference_workers.extend(server.launch_inference_worker(lit_api))
+
     server._prepare_app_run(server.app)
+
+    if worker_monitor:
+        server._start_worker_monitoring(server.manager, {})
+
     if is_package_installed("mcp"):
         from litserve.mcp import _LitMCPServerConnector
 
@@ -284,7 +305,32 @@ class _TimedInitMeta(ABCMeta):
         return instance
 
 
-def add_ssl_context_from_env(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+_SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
+
+
+def parse_size(size: Union[int, float, str], *, name: str = "size") -> int:
+    """Convert a size such as ``1048576``, ``"500KB"``, ``"2MB"`` or ``"1GB"`` to a number of bytes.
+
+    Units are binary (1KB = 1024 bytes) and case-insensitive. Numbers and plain numeric strings are bytes.
+
+    Raises:
+        ValueError: If the size is malformed or not positive.
+
+    """
+    msg = f"{name} must be a positive number of bytes or a string like '10MB', but got {size!r}"
+    if isinstance(size, bool) or not isinstance(size, (int, float, str)):
+        raise ValueError(msg)
+    if isinstance(size, str):
+        match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([KMG]?B)?\s*", size.upper())
+        if match is None:
+            raise ValueError(msg)
+        size = float(match.group(1)) * _SIZE_UNITS[match.group(2) or "B"]
+    if not 1 <= size < math.inf:  # also rejects nan
+        raise ValueError(msg)
+    return int(size)
+
+
+def add_ssl_context_from_env(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Loads SSL context from base64-encoded environment variables.
 
     This function checks for the presence of `LIGHTNING_CERT_PEM` and
@@ -304,13 +350,12 @@ def add_ssl_context_from_env(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         sensitive data on disk.
 
     Returns:
-        Dict[str, Any]: A dictionary containing `ssl_certfile` and `ssl_keyfile`
+        dict[str, Any]: A dictionary containing `ssl_certfile` and `ssl_keyfile`
         keys with `pathlib.Path` objects pointing to the temporary files.
         If either of the required environment variables is missing, it
         returns an empty dictionary.
 
     """
-
     if "ssl_keyfile" in kwargs and "ssl_certfile" in kwargs:
         return kwargs
 
@@ -325,9 +370,10 @@ def add_ssl_context_from_env(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     cert_key = base64.b64decode(cert_key_b64).decode("utf-8")
 
     # Write to temporary files
-    with tempfile.NamedTemporaryFile(mode="w+", delete=False) as cert_file, tempfile.NamedTemporaryFile(
-        mode="w+", delete=False
-    ) as key_file:
+    with (
+        tempfile.NamedTemporaryFile(mode="w+", delete=False) as cert_file,
+        tempfile.NamedTemporaryFile(mode="w+", delete=False) as key_file,
+    ):
         cert_file.write(cert_pem)
         cert_file.flush()
         key_file.write(cert_key)
@@ -337,3 +383,11 @@ def add_ssl_context_from_env(kwargs: Dict[str, Any]) -> Dict[str, Any]:
 
         # Return a dictionary with Path objects to the created files
         return {"ssl_keyfile": Path(key_file.name), "ssl_certfile": Path(cert_file.name), **kwargs}
+
+
+@dataclasses.dataclass
+class ResponseBufferItem:
+    event: asyncio.Event
+    response_queue: Optional[deque] = None
+    worker_id: Optional[int] = None
+    response: Optional[Any] = None

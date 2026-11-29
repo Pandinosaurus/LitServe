@@ -1,4 +1,6 @@
 import asyncio
+import io
+import logging
 import re
 import time
 
@@ -9,16 +11,17 @@ from httpx import ASGITransport, AsyncClient
 
 import litserve as ls
 from litserve.callbacks import CallbackRunner, EventTypes
-from litserve.callbacks.defaults import PredictionTimeLogger
+from litserve.callbacks.defaults import PredictionTimeLogger, metric_callback
 from litserve.callbacks.defaults.metric_callback import RequestTracker
 from litserve.utils import wrap_litserve_start
 
 
 async def run_simple_request(server, num_requests=1):
     with wrap_litserve_start(server) as server:
-        async with LifespanManager(server.app) as manager, AsyncClient(
-            transport=ASGITransport(app=manager.app), base_url="http://test"
-        ) as ac:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
             responses = [ac.post("/predict", json={"input": 4.0}) for _ in range(num_requests)]
             responses = await asyncio.gather(*responses)
             for response in responses:
@@ -53,7 +56,25 @@ def test_callback(capfd):
     assert re.search(pattern, captured.out), f"Expected pattern not found in output: {captured.out}"
 
 
-def test_metric_logger(capfd):
+@pytest.fixture
+def metric_log_capture():
+    """Add a StringIO handler to the metric callback logger and yield the stream.
+
+    litserve's logger has propagate=False so capfd/caplog won't intercept it. For callbacks that fire in the main
+    process (e.g. RequestTracker), this is the only reliable way to capture log output on all platforms.
+
+    """
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    metric_logger = logging.getLogger(metric_callback.__name__)
+    metric_logger.addHandler(handler)
+    try:
+        yield stream
+    finally:
+        metric_logger.removeHandler(handler)
+
+
+def test_metric_logger(metric_log_capture):
     cb = PredictionTimeLogger()
     cb_runner = CallbackRunner()
     cb_runner._add_callbacks(cb)
@@ -61,21 +82,70 @@ def test_metric_logger(capfd):
     cb_runner.trigger_event(EventTypes.BEFORE_PREDICT.value, lit_api=None)
     cb_runner.trigger_event(EventTypes.AFTER_PREDICT.value, lit_api=None)
 
-    captured = capfd.readouterr()
+    output = metric_log_capture.getvalue()
     pattern = r"Prediction took \d+\.\d{2} seconds"
-    assert re.search(pattern, captured.out), f"Expected pattern not found in output: {captured.out}"
+    assert re.search(pattern, output), f"Expected pattern not found in log: {output}"
 
 
 @pytest.mark.asyncio
-async def test_request_tracker(capfd):
+async def test_request_tracker(metric_log_capture):
     lit_api = SlowAPI()
 
     server = ls.LitServer(lit_api, track_requests=False, callbacks=[RequestTracker()])
     await run_simple_request(server, 1)
-    captured = capfd.readouterr()
-    assert "Active requests: None" in captured.out, f"Expected pattern not found in output: {captured.out}"
+    assert "Active requests: None" in metric_log_capture.getvalue(), (
+        f"Expected pattern not found in log: {metric_log_capture.getvalue()}"
+    )
+
+    metric_log_capture.truncate(0)
+    metric_log_capture.seek(0)
 
     server = ls.LitServer(lit_api, track_requests=True, callbacks=[RequestTracker()])
     await run_simple_request(server, 4)
-    captured = capfd.readouterr()
-    assert "Active requests: 4" in captured.out, f"Expected pattern not found in output: {captured.out}"
+    assert "Active requests: 4" in metric_log_capture.getvalue(), (
+        f"Expected pattern not found in log: {metric_log_capture.getvalue()}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_request_tracker_with_spec(metric_log_capture):
+    from litserve.specs.openai_embedding import OpenAIEmbeddingSpec
+    from litserve.test_examples.openai_embedding_spec_example import TestEmbedAPI
+
+    lit_api = TestEmbedAPI(spec=OpenAIEmbeddingSpec())
+    server = ls.LitServer(lit_api, track_requests=True, callbacks=[RequestTracker()])
+
+    with wrap_litserve_start(server) as server:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
+            resp = await ac.post("/v1/embeddings", json={"input": "test", "model": "test"})
+            assert resp.status_code == 200
+
+    assert "Active requests: 1" in metric_log_capture.getvalue(), (
+        f"Expected pattern not found in log: {metric_log_capture.getvalue()}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_request_tracker_with_openai_spec(metric_log_capture):
+    from litserve.specs.openai import OpenAISpec
+    from litserve.test_examples.openai_spec_example import TestAPI
+
+    lit_api = TestAPI(spec=OpenAISpec())
+    server = ls.LitServer(lit_api, track_requests=True, callbacks=[RequestTracker()])
+
+    with wrap_litserve_start(server) as server:
+        async with (
+            LifespanManager(server.app) as manager,
+            AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as ac,
+        ):
+            resp = await ac.post(
+                "/v1/chat/completions", json={"messages": [{"role": "user", "content": "test"}], "model": "test"}
+            )
+            assert resp.status_code == 200
+
+    assert "Active requests: 1" in metric_log_capture.getvalue(), (
+        f"Expected pattern not found in log: {metric_log_capture.getvalue()}"
+    )

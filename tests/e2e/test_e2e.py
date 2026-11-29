@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import base64
 import json
 import os
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 
@@ -33,13 +33,21 @@ def e2e_from_file(filename):
         def wrapper(*args, **kwargs):
             process = subprocess.Popen(
                 [sys.executable, filename],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,  # Merge stdout and stderr
                 stdin=subprocess.DEVNULL,
+                text=True,  # so we get strings instead of bytes
+                bufsize=1,  # line-buffered
             )
-            time.sleep(5)
 
             try:
+                # Print logs in real-time
+                for line in process.stdout:
+                    print(line, end="")
+                    if "Application startup complete." in line:
+                        break
+
+                # Give your test function a chance to run
                 test_fn(*args, **kwargs)
             except Exception:
                 raise
@@ -385,6 +393,13 @@ def test_openai_embedding_parity():
     for data in response.data:
         assert len(data.embedding) == 768, f"Expected 768 dimensions but got {len(data.embedding)}"
 
+    # the SDK returns the raw payload when the caller explicitly asks for base64
+    response = client.embeddings.create(model="lit", input=input_text, encoding_format="base64")
+    embedding = response.data[0].embedding
+    assert isinstance(embedding, str), "Expected a base64 string but got something else"
+    # decoding gives raw bytes, so the length pins both the dimensions and the 4-byte float32 width
+    assert len(base64.b64decode(embedding)) == 768 * 4, "Expected 768 little-endian float32 values"
+
 
 @e2e_from_file("tests/e2e/default_async_streaming.py")
 def test_e2e_default_async_streaming():
@@ -427,11 +442,14 @@ async def test_mcp_server():
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
-    async with streamablehttp_client("http://localhost:8000/mcp/") as (
-        read_stream,
-        write_stream,
-        _,
-    ), ClientSession(read_stream, write_stream) as session:
+    async with (
+        streamablehttp_client("http://localhost:8000/mcp/") as (
+            read_stream,
+            write_stream,
+            _,
+        ),
+        ClientSession(read_stream, write_stream) as session,
+    ):
         await session.initialize()
         result = await session.list_tools()
         assert len(result.tools) == 1, f"Expected 1 tool. Result: {result}"
